@@ -113,11 +113,34 @@ object XposedServiceGate {
         SettingsState.nfcSelectedAid = (all[BridgeContract.KEY_NFC_SELECTED_AID] as? String) ?: ""
         SettingsState.nfcSelectedCid = (all[BridgeContract.KEY_NFC_SELECTED_CID] as? String) ?: ""
         SettingsState.nfcSelectedName = (all[BridgeContract.KEY_NFC_SELECTED_NAME] as? String) ?: ""
+        // BLE 方案（`docs/46` §7）：默认关 / 自动上电关 / M1 / 息屏可用开 / 口袋与夜间关
+        SettingsState.bleEnabled = all[BridgeContract.KEY_BLE_ENABLED] as? Boolean ?: false
+        SettingsState.bleAutoPower = all[BridgeContract.KEY_BLE_AUTO_POWER] as? Boolean ?: false
+        SettingsState.blePowerMode = (all[BridgeContract.KEY_BLE_POWER_MODE] as? String) ?: "M1"
+        SettingsState.bleScreenOff = all[BridgeContract.KEY_BLE_SCREEN_OFF] as? Boolean ?: false
+        SettingsState.bleFrameMode =
+            (all[BridgeContract.KEY_BLE_FRAME_MODE] as? Number)?.toInt()
+                ?: BridgeContract.DEF_BLE_FRAME_MODE
+        SettingsState.bleBoost = all[BridgeContract.KEY_BLE_BOOST] as? Boolean ?: false
+        SettingsState.blePocket = all[BridgeContract.KEY_BLE_POCKET] as? Boolean ?: false
+        SettingsState.bleNight = all[BridgeContract.KEY_BLE_NIGHT] as? Boolean ?: false
+        SettingsState.bleScreenThreshold = (all[BridgeContract.KEY_BLE_SCREEN_THRESHOLD] as? Number)?.toInt()
+            ?: BridgeContract.DEF_BLE_SCREEN_THRESHOLD
+        SettingsState.blePocketThreshold = (all[BridgeContract.KEY_BLE_POCKET_THRESHOLD] as? Number)?.toInt()
+            ?: BridgeContract.DEF_BLE_POCKET_THRESHOLD
+        SettingsState.bleMac = (all[BridgeContract.KEY_BLE_MAC] as? String) ?: ""
+        SettingsState.bleName = (all[BridgeContract.KEY_BLE_NAME] as? String) ?: ""
         // Hook 三层与卡列表存于本 App 私有 SP（NfcLocalState），不在 remote prefs 里
         SettingsState.reloadNfcLocal()
         // 配置也回填一份到 ConfigStore —— 模块进程若承担执行层，判据/窗口要读它
         // （宿主进程的 ConfigStore 由 RemotePrefs 监听器维护，两条路径互不干扰）
         com.bydhooker.autostart.bridge.ConfigStore.syncFromSnapshot(all)
+        // 3.4.12：进程启动/桥绑定后把 BLE 配置落到蓝牙侧文件（保证文件先存在，
+        // 蓝牙进程此后不再依赖"能不能收到 remote prefs 推送"）
+        republishBleConfig()
+        // 3.5.1：模块 App **启动的瞬间**再写一次扫描参数（用户要求）。
+        // 内部自带"每进程一次"幂等 + 只在「优化」开着时才动 root，关着直接跳过。
+        com.bydhooker.autostart.core.BleScanTune.applyBoostOnLaunch(com.bydhooker.autostart.BydApp.appCtx)
     }
 
     /** 读桥键（诊断结果 / 日志快照回读）。 */
@@ -244,6 +267,158 @@ object XposedServiceGate {
     fun writeDataAgeLimitSec(v: Int) {
         editor()?.putInt(BridgeContract.KEY_DATA_AGE_LIMIT_SEC, v)?.commit()
         SettingsState.dataAgeLimitSec = v
+    }
+
+    /**
+     * 把当前 BLE 配置落到蓝牙侧文件（3.4.12）。
+     *
+     * 【为什么不能只靠 remote prefs】BT 进程那份 prefs 是「只读镜像 + 增量 diff」，
+     * 漏一次推送就永久落后（2026-11-27 实测僵死 15 小时）。文件通道每次全量、天然自愈。
+     * 两侧都带 `rev`，BT 侧取 rev 大的那份 → 通道互不覆盖。
+     *
+     * 文本用 [SettingsState]（UI 真值）生成，不能用 `ConfigStore`（模块进程里只是启动快照）。
+     */
+    private fun republishBleConfig() {
+        try {
+            val rev = System.currentTimeMillis()
+            // 先落文件再写 prefs：文件是主通道，prefs 只用来兜底比较 rev
+            com.bydhooker.autostart.core.SystemAssetPublisher.requestBleConfigPublish(
+                com.bydhooker.autostart.BydApp.appCtx,
+                buildBleConfigText(rev)
+            )
+            editor()?.putLong(BridgeContract.KEY_BLE_CFG_REV, rev)?.commit()
+        } catch (_: Throwable) {
+            // 发布失败不能影响设置写入本身（蓝牙侧还有 prefs 通道兜底）
+        }
+    }
+
+    /** 键名必须与 `BridgeContract` 一致：BT 侧 `ConfigStore.syncFromSnapshot` 才认。 */
+    private fun buildBleConfigText(rev: Long): String = buildString {
+        append("cfgRev=").append(rev).append('\n')
+        append("bleEnabled=").append(SettingsState.bleEnabled).append('\n')
+        append("bleAutoPower=").append(SettingsState.bleAutoPower).append('\n')
+        append("blePowerMode=").append(SettingsState.blePowerMode).append('\n')
+        append("bleScreenOff=").append(SettingsState.bleScreenOff).append('\n')
+        append("bleFrameMode=").append(SettingsState.bleFrameMode).append('\n')
+        append("bleBoost=").append(SettingsState.bleBoost).append('\n')
+        append("blePocket=").append(SettingsState.blePocket).append('\n')
+        append("bleNight=").append(SettingsState.bleNight).append('\n')
+        append("bleScreenThreshold=").append(SettingsState.bleScreenThreshold).append('\n')
+        append("blePocketThreshold=").append(SettingsState.blePocketThreshold).append('\n')
+        append("bleMac=").append(SettingsState.bleMac).append('\n')
+        append("bleName=").append(SettingsState.bleName).append('\n')
+    }
+
+    // ---- BLE 接近解锁（`docs/46` §7）----
+    //
+    // 全部走 remote prefs（**不写 Settings.Global**）：BT 进程用
+    // `getRemotePreferences("bydhooker_main")` 读，与 NFC/三击的配置通道一致。
+    // 每个 writer 都"先提交再回填 UI"，与既有 writer 同款（乐观更新靠回填纠正）。
+
+    fun writeBleEnabled(v: Boolean) {
+        editor()?.putBoolean(BridgeContract.KEY_BLE_ENABLED, v)?.commit()
+        SettingsState.bleEnabled = v
+        // 关掉时立刻触发一次状态复位，避免"关了还按旧窗口继续判"（注入侧 listener 也会收到）
+        if (!v) com.bydhooker.autostart.core.BleHitDetector.reset()
+        republishBleConfig()
+    }
+
+    fun writeBleAutoPower(v: Boolean) {
+        editor()?.putBoolean(BridgeContract.KEY_BLE_AUTO_POWER, v)?.commit()
+        SettingsState.bleAutoPower = v
+        republishBleConfig()
+    }
+
+    fun writeBlePowerMode(v: String) {
+        editor()?.putString(BridgeContract.KEY_BLE_POWER_MODE, v)?.commit()
+        SettingsState.blePowerMode = v
+        republishBleConfig()
+    }
+
+    fun writeBleScreenOff(v: Boolean) {
+        editor()?.putBoolean(BridgeContract.KEY_BLE_SCREEN_OFF, v)?.commit()
+        SettingsState.bleScreenOff = v
+        republishBleConfig()
+    }
+
+    /**
+     * 解锁判定粒度（1 = 单帧 / 2 = 双帧）。
+     *
+     * 3.5.0 起这是**独立选项**，不再随屏幕状态切换 —— 也不再和「优化」「息屏解锁」
+     * 联动：三件事分别是「多快解锁」「扫多勤」「息屏算不算」，互不隶属。
+     */
+    fun writeBleFrameMode(v: Int) {
+        val mode = if (v == 2) 2 else 1
+        editor()?.putInt(BridgeContract.KEY_BLE_FRAME_MODE, mode)?.commit()
+        SettingsState.bleFrameMode = mode
+        republishBleConfig()
+    }
+
+    /**
+     * 「优化解锁体验」= 让扫描参数锁定 66/660（10% 占空比）。
+     *
+     * 3.5.1：**本进程立刻用 root 直写**（`BleScanTune`），不再依赖蓝牙进程订阅 prefs
+     * ——那条通道在本机实测从不回调（docs/47 §4.8），"打开的瞬间"根本做不到。
+     * 写入放后台线程（`su` 有 100~300 ms 开销，不能压在主线程上）。
+     * prefs 与配置文件照旧提交：蓝牙侧判定口径（`BleConfig.wantBoost`）仍要读它。
+     */
+    fun writeBleBoost(v: Boolean) {
+        editor()?.putBoolean(BridgeContract.KEY_BLE_BOOST, v)?.commit()
+        SettingsState.bleBoost = v
+        republishBleConfig()
+        val ctx = com.bydhooker.autostart.BydApp.appCtx
+        // 本地镜像：启动 App 时用它判断"要不要写"，不依赖可能僵死的 remote prefs
+        com.bydhooker.autostart.core.BleScanTune.rememberBoostOn(ctx, v)
+        Thread({
+            try {
+                com.bydhooker.autostart.core.BleScanTune.applyBoost(ctx, v)
+            } catch (_: Throwable) {
+            }
+        }, "bydhooker-ble-boost").apply { isDaemon = true }.start()
+    }
+
+    fun writeBlePocket(v: Boolean) {
+        editor()?.putBoolean(BridgeContract.KEY_BLE_POCKET, v)?.commit()
+        SettingsState.blePocket = v
+        republishBleConfig()
+    }
+
+    fun writeBleNight(v: Boolean) {
+        editor()?.putBoolean(BridgeContract.KEY_BLE_NIGHT, v)?.commit()
+        SettingsState.bleNight = v
+        republishBleConfig()
+    }
+
+    fun writeBleScreenThreshold(v: Int) {
+        val clamped = v.coerceIn(-90, -40)
+        editor()?.putInt(BridgeContract.KEY_BLE_SCREEN_THRESHOLD, clamped)?.commit()
+        SettingsState.bleScreenThreshold = clamped
+        republishBleConfig()
+    }
+
+    fun writeBlePocketThreshold(v: Int) {
+        val clamped = v.coerceIn(-90, -40)
+        editor()?.putInt(BridgeContract.KEY_BLE_POCKET_THRESHOLD, clamped)?.commit()
+        SettingsState.blePocketThreshold = clamped
+        republishBleConfig()
+    }
+
+    /**
+     * 绑定目标车 —— **两键原子提交**（MAC 是判据，name 只用于显示）。
+     *
+     * 与 NFC 的三键提交同理：不允许只改其中一个。MAC 统一转大写冒号格式，
+     * 避免"写进去小写、注入侧按大写比"的低级不一致。
+     */
+    fun writeBleTarget(mac: String, name: String) {
+        val normalized = mac.trim().replace('-', ':').uppercase()
+        editor()
+            ?.putString(BridgeContract.KEY_BLE_MAC, normalized)
+            ?.putString(BridgeContract.KEY_BLE_NAME, name)
+            ?.commit()
+        SettingsState.bleMac = normalized
+        SettingsState.bleName = name
+        com.bydhooker.autostart.core.BleHitDetector.reset()
+        republishBleConfig()
     }
 
     /**

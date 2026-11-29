@@ -40,6 +40,10 @@ public final class IslandController {
     private static final long SUCCESS_HOLD_MS = 1000L;
     private static final long FAIL_HOLD_MS = 1800L;      // 1.0 s 动画播完 + 0.8 s 停留
     private static final long S1_WATCHDOG_MS = 90_000L;
+    /** 仅解锁：UNLOCK_SEND 的 watchdog（解锁确认判据上限 8 s + 余量）。 */
+    private static final long UNLOCK_WATCHDOG_MS = 20_000L;
+    /** 仅解锁：「解锁未确认」要多留一会儿 —— 它承载"其实没解开"的信息，1.8 s 读不完。 */
+    private static final long UNLOCK_PENDING_HOLD_MS = 5000L;
 
     /**
      * 「解锁未锁车」提醒：**与岛完全分离**的独立 channel / 独立 id。
@@ -139,6 +143,13 @@ public final class IslandController {
                 H.postDelayed(CANCEL, SUCCESS_ANIM_MS + SUCCESS_HOLD_MS);
             } else if (IslandEvent.TYPE_SEND.equals(type)) {
                 H.postDelayed(CANCEL, S1_WATCHDOG_MS);
+            } else if (IslandEvent.TYPE_UNLOCK_SEND.equals(type)) {
+                // 3.4.11：解锁确认判据上限 8 s，watchdog 略放大作兜底
+                H.postDelayed(CANCEL, UNLOCK_WATCHDOG_MS);
+            } else if (IslandEvent.TYPE_UNLOCK_OK.equals(type)) {
+                H.postDelayed(CANCEL, SUCCESS_ANIM_MS + SUCCESS_HOLD_MS);
+            } else if (IslandEvent.TYPE_UNLOCK_PENDING.equals(type)) {
+                H.postDelayed(CANCEL, UNLOCK_PENDING_HOLD_MS);
             } else if (IslandEvent.TYPE_OPEN.equals(type) || IslandEvent.TYPE_REFRESH.equals(type)) {
                 H.postDelayed(CANCEL, window * 1000L + 3000L);
             } else {
@@ -175,6 +186,18 @@ public final class IslandController {
         }
         if (IslandEvent.TYPE_SEND.equals(type)) {
             return "正在上电";
+        }
+        if (IslandEvent.TYPE_UNLOCK_SEND.equals(type)) {
+            return "正在解锁";
+        }
+        if (IslandEvent.TYPE_UNLOCK_OK.equals(type)) {
+            return "解锁成功";
+        }
+        if (IslandEvent.TYPE_UNLOCK_PENDING.equals(type)) {
+            return "解锁未确认";
+        }
+        if (IslandEvent.TYPE_UNLOCK_FAIL.equals(type)) {
+            return "解锁失败";
         }
         if (IslandEvent.TYPE_OPEN.equals(type) || IslandEvent.TYPE_REFRESH.equals(type)) {
             return "等待开门上电";
@@ -235,6 +258,11 @@ public final class IslandController {
         }
         if ("nfc".equals(source)) {
             return "NFC 刷卡";
+        }
+        // 2026-11-26：BLE 来源（docs/46）此前落到默认分支被写成「App 解锁」，
+        // 未锁车提醒的文案会张冠李戴。
+        if ("ble".equals(source)) {
+            return "靠近车辆";
         }
         return "App 解锁";
     }

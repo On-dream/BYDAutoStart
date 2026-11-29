@@ -82,6 +82,22 @@ object HostLogReader {
         "/data/data/$HOST_PKG/files/bydhooker/events.log",
     )
 
+    /** 蓝牙扩展包名（BLE 执行源，`docs/46`）。 */
+    private const val BT_PKG = "com.xiaomi.bluetooth"
+
+    /**
+     * 蓝牙进程日志候选路径。
+     *
+     * 【为什么先 user_de】实测 `com.xiaomi.bluetooth` 的 dataDir 是
+     * `/data/user_de/0/...`（设备加密存储），日志与就绪标记都落在那；
+     * `user/0` 只是兜底（某些 ROM 可能不同）。
+     */
+    private val BT_CANDIDATES = listOf(
+        "/data/user_de/0/$BT_PKG/files/bydhooker/events.log",
+        "/data/user/0/$BT_PKG/files/bydhooker/events.log",
+        "/data/data/$BT_PKG/files/bydhooker/events.log",
+    )
+
     /**
      * su 绝对路径候选（按「App UID 最可能真正跑得起来」排序）。
      *
@@ -204,11 +220,31 @@ object HostLogReader {
      * 失败时**不抛异常**：返回 [Result] 的 `text == null`，用 [Result.status] 说明原因，
      * 调用方据此决定要弹什么提示；导出件里也照此写原因行。
      */
-    fun readRaw(): Result {
+    fun readRaw(): Result = readFrom(CANDIDATES, "host_snapshot.log")
+
+    /**
+     * 读蓝牙扩展进程（`com.xiaomi.bluetooth`）的 `events.log` 全文。
+     *
+     * 【为什么需要】BLE 的判定/下发/档位全在这个进程里（`docs/46`），
+     * 不把这段并进导出，用户测完导出一看「什么都没发生」——2026-11-25 首次实车测试
+     * 就踩到了：导出件里连一条 `BLE_FRAME` 都没有，无法自查。
+     *
+     * 走与宿主同一套 `su` + 临时文件机制（App 进程里 `su -c cat` 直接取 stdout 拿回来是空串，
+     * 必须重定向到文件再读，见 [readFrom] 注释）。
+     */
+    fun readBtLog(): Result = readFrom(BT_CANDIDATES, "bt_snapshot.log")
+
+    /**
+     * 通用读取（宿主 / 蓝牙共用）：逐 su 路径 × flag 形态 × 候选路径试，命中即返回。
+     *
+     * @param paths    候选日志路径（按优先级）
+     * @param dstName  本 App cache 里的落地文件名（重定向目标）
+     */
+    private fun readFrom(paths: List<String>, dstName: String): Result {
         val ctx = appCtx
             ?: return Result(null, Status.FAILED, "未初始化（HostLogReader.attach 未调用）")
-        val dst = File(ctx.cacheDir, "host_snapshot.log")
-        val errFile = File(ctx.cacheDir, "host_snapshot.err")
+        val dst = File(ctx.cacheDir, dstName)
+        val errFile = File(ctx.cacheDir, dstName.replace(".log", ".err"))
         lastError = ""
 
         val deadline = System.currentTimeMillis() + SU_TOTAL_BUDGET_MS
@@ -222,7 +258,7 @@ object HostLogReader {
 
         // ① 优先复用上次成功的 (su, flag) 组合 —— 省掉一轮全量探测
         if (goodBin in SU_BINS.indices && goodFlag in SU_FLAGS.indices) {
-            for (path in CANDIDATES) {
+            for (path in paths) {
                 val a = attempt(goodBin, goodFlag, path, dst, errFile)
                 when (a.kind) {
                     Kind.OK -> return doneOk(a)
@@ -239,7 +275,7 @@ object HostLogReader {
         // ② 逐 su 路径 × 逐 flag 形态 × 逐候选路径
         bin@ for (bi in SU_BINS.indices) {
             for (fi in SU_FLAGS.indices) {
-                for (path in CANDIDATES) {
+                for (path in paths) {
                     if (System.currentTimeMillis() > deadline) {
                         return budgetExhausted(sawNoSu, sawTimeout, sawNoFile, sawOther, attempts, firstDiag)
                     }

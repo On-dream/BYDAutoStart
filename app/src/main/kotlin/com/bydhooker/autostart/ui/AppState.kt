@@ -50,6 +50,81 @@ object SettingsState {
     /** 「NFC 触发卡」选择弹窗是否可见（2026-11-11 23:4x：下拉行点击后弹出）。 */
     var showNfcCardPicker: Boolean by mutableStateOf(false)
 
+    // ---- BLE 接近解锁（`docs/46`；2026-11-25）----
+    //
+    // 键口径与 ConfigStore 一致；**默认值在 UI 侧必须与 BridgeContract.DEF_* 同步**
+    //（否则「界面显示 -62」与「注入进程实际用 -72」会分裂）。
+    var bleEnabled: Boolean by mutableStateOf(false)
+    var bleAutoPower: Boolean by mutableStateOf(false)
+    /** 内部值 M1（开门上电）/ M2（解锁上电）；**独立于 APP 方案的 [mode]**。 */
+    var blePowerMode: String by mutableStateOf("M1")
+    var bleScreenOff: Boolean by mutableStateOf(false)
+    /** 解锁判定粒度：1 = 单帧，2 = 双帧。**与屏幕状态无关**（3.5.0）。 */
+    var bleFrameMode: Int by mutableStateOf(com.bydhooker.autostart.bridge.BridgeContract.DEF_BLE_FRAME_MODE)
+    /** 优化解锁体验：锁定扫描参数 66/660（10% 占空比）。与屏幕状态无关。 */
+    var bleBoost: Boolean by mutableStateOf(false)
+    var blePocket: Boolean by mutableStateOf(false)
+    var bleNight: Boolean by mutableStateOf(false)
+    var bleScreenThreshold: Int by mutableStateOf(com.bydhooker.autostart.bridge.BridgeContract.DEF_BLE_SCREEN_THRESHOLD)
+    var blePocketThreshold: Int by mutableStateOf(com.bydhooker.autostart.bridge.BridgeContract.DEF_BLE_POCKET_THRESHOLD)
+    /** 目标车 MAC（大写冒号）；空 = 未绑定，注入侧不判定。 */
+    var bleMac: String by mutableStateOf("")
+    /** 目标车显示名（仅 UI）。 */
+    var bleName: String by mutableStateOf("")
+
+    /**
+     * 蓝牙扩展侧 Hook 是否已就绪（读 `com.xiaomi.bluetooth` 私有目录里的标记文件）。
+     *
+     * 跨进程查不到 Hook 状态，与三击同款做法：注入侧装配成功写 `ble.ready`，
+     * 设置页用 root `cat` 判断。**读不到一律按"未就绪"**（保守，不承诺能力）。
+     */
+    var bleHookReady: Boolean by mutableStateOf(false)
+
+    /** 上一次写进日志的就绪值（只在变化时记一条，见 [reloadBleHookState]）。 */
+    private var lastBleReadyLogged: Boolean? = null
+
+    /** 「使用须知」二级页入口（由 SettingsActivity 注入，约定同 [openGuide]）。 */
+    var openBleGuide: (() -> Unit)? = null
+
+    /**
+     * 申请蓝牙运行时权限的入口（由 `SettingsActivity` 注入，约定同 [exportLogs]）。
+     *
+     * BLE 页的「选择车机BLE蓝牙 / 获取信号强度」都要 App 自己扫一次，
+     * 而权限必须由 Activity 申请（本工程没有 activity-compose）。
+     * **null = Activity 未就绪**，此时点击应无动作而不是崩。
+     */
+    var requestBlePermission: (() -> Unit)? = null
+
+    /**
+     * 刷新 BLE Hook 就绪标记（异步，几百毫秒）。
+     * 调用时机：`SettingsActivity.onResume`、BLE 页进入时。
+     */
+    fun reloadBleHookState() {
+        val ctx = appContext ?: return
+        Thread({
+            val ready = try {
+                com.bydhooker.autostart.data.BleMarker.isHookReady(ctx)
+            } catch (_: Throwable) {
+                false
+            }
+            // 只在**状态变化**时记一条：原来每次 onResume 都写（实测一小时三十多条
+            // `BLE_READY hookReady=true`），把导出日志刷得没法看。
+            if (lastBleReadyLogged != ready) {
+                lastBleReadyLogged = ready
+                try {
+                    com.bydhooker.autostart.core.EventLog.info(
+                        "BLE_READY",
+                        "hookReady=$ready|" + com.bydhooker.autostart.data.BleMarker.describe(ctx),
+                    )
+                } catch (_: Throwable) {
+                }
+            }
+            android.os.Handler(android.os.Looper.getMainLooper()).post {
+                bleHookReady = ready
+            }
+        }, "bydhooker-ble-state").apply { isDaemon = true }.start()
+    }
+
     // ---- 电源键三击（`docs/32`，2026-11-12 23:4x）----
     /** 三击开关。默认关：首次注入绝不误触发车控。 */
     var tripleEnabled: Boolean by mutableStateOf(false)

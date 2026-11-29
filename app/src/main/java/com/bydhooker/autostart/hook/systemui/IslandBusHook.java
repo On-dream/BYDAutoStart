@@ -24,9 +24,13 @@ import io.github.libxposed.api.XposedInterface;
  * （smali4:74-107,158-177）。本 Hook 在自定义 method 上直接 return，
  * 原校验根本不会执行；其余 method 一律 chain.proceed() 原样放行。
  *
- * 【调用方白名单】只放行 system_server(1000)、root(0)、官方 App、tsmclient，
+ * 【调用方白名单】只放行 system_server(1000)、root(0)、官方 App、tsmclient、蓝牙扩展，
  * 避免任意应用伪造岛事件。用 getPackagesForUid 而不是 getApplicationInfo，
  * 不受模块 Manifest <queries> 包可见性限制。
+ *
+ * 【2026-11-26 补 com.xiaomi.bluetooth】BLE 的上电链跑在蓝牙进程里（`docs/46`），
+ * 它发来的岛事件因为不在白名单被 `ISLAND_DENY` 丢掉 —— 表现为"上电成功但没有岛"。
+ * 蓝牙进程是 uid 1002 的系统应用，加进白名单不会放宽到任意应用。
  */
 public final class IslandBusHook implements XposedInterface.Hooker {
 
@@ -35,6 +39,7 @@ public final class IslandBusHook implements XposedInterface.Hooker {
     private static final String[] ALLOWED_PKGS = {
             "com.byd.aeri.caranywhere",
             "com.miui.tsmclient",
+            "com.xiaomi.bluetooth",
     };
 
     private IslandBusHook() {
@@ -59,7 +64,8 @@ public final class IslandBusHook implements XposedInterface.Hooker {
             Context ctx = ((ContentProvider) thiz).getContext();
             SysUiLog.init(ctx);
             if (!allowed(ctx, uid)) {
-                SysUiLog.w("ISLAND_DENY", "uid=" + uid);
+                // 日志里带上包名：只写 uid=1002 时，排查时还得自己换算成"哪个进程"。
+                SysUiLog.w("ISLAND_DENY", "uid=" + uid + "|pkgs=" + pkgsOf(ctx, uid));
                 return empty(false);
             }
             Bundle extras = (Bundle) chain.getArg(2);
@@ -89,21 +95,27 @@ public final class IslandBusHook implements XposedInterface.Hooker {
         if (uid == 1000 || uid == 0) {
             return true;                          // system_server / root
         }
-        try {
-            PackageManager pm = ctx.getPackageManager();
-            String[] pkgs = pm.getPackagesForUid(uid);
-            if (pkgs == null) {
-                return false;
-            }
-            for (String p : pkgs) {
-                for (String allow : ALLOWED_PKGS) {
-                    if (allow.equals(p)) {
-                        return true;
-                    }
+        String[] pkgs = pkgsOf(ctx, uid);
+        if (pkgs == null) {
+            return false;
+        }
+        for (String p : pkgs) {
+            for (String allow : ALLOWED_PKGS) {
+                if (allow.equals(p)) {
+                    return true;
                 }
             }
-        } catch (Throwable ignored) {
         }
         return false;
+    }
+
+    /** 取该 uid 的包名（诊断日志用；失败返回空串数组）。 */
+    private static String[] pkgsOf(Context ctx, int uid) {
+        try {
+            String[] pkgs = ctx.getPackageManager().getPackagesForUid(uid);
+            return pkgs == null ? new String[0] : pkgs;
+        } catch (Throwable ignored) {
+            return new String[0];
+        }
     }
 }

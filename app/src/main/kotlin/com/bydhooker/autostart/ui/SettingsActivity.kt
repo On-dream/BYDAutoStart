@@ -77,9 +77,43 @@ class SettingsActivity : ComponentActivity() {
      */
     private lateinit var exportLauncher: androidx.activity.result.ActivityResultLauncher<String>
 
+    /**
+     * BLE 运行时权限入口（2026-11-25，`docs/46` §9）。
+     *
+     * 只在「选择车机BLE蓝牙 / 获取信号强度」时按需申请 —— 不在启动时弹，
+     * 避免第一次打开 App 就被无关权限打断。授予结果不回填 UI：
+     * 用户返回 BLE 页再点一次即可（`BleScanner.hasPermission` 每次实时查）。
+     */
+    private lateinit var blePermLauncher:
+        androidx.activity.result.ActivityResultLauncher<Array<String>>
+
+    private fun registerBlePermissionLauncher() {
+        blePermLauncher = registerForActivityResult(
+            androidx.activity.result.contract.ActivityResultContracts.RequestMultiplePermissions(),
+        ) { _ ->
+            // 结果不缓存：BLE 页每次操作前都会重新查权限，比在这里维护一份状态更可靠
+        }
+        SettingsState.requestBlePermission = {
+            val perms = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {
+                arrayOf(
+                    android.Manifest.permission.BLUETOOTH_SCAN,
+                    android.Manifest.permission.BLUETOOTH_CONNECT,
+                )
+            } else {
+                // API 26~30：BLE 扫描按旧口径要精确定位
+                arrayOf(android.Manifest.permission.ACCESS_FINE_LOCATION)
+            }
+            try {
+                blePermLauncher.launch(perms)
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         registerExportLauncher()
+        registerBlePermissionLauncher()
         XposedServiceGate.register()
         SettingsState.appContext = applicationContext
         // 设置页进程自己的装配（宿主装配只在官方 App 进程跑；架构 A 授权流程
@@ -167,6 +201,8 @@ class SettingsActivity : ComponentActivity() {
         SettingsState.reloadNfcLocal()
         // 三击开关/就绪标记（`docs/32`）：开关在 system_server 侧读，模块这边只做展示与写入
         SettingsState.reloadTripleState()
+        // BLE Hook 就绪标记（`docs/46` §8）：读蓝牙进程私有目录，需要 root，故异步
+        SettingsState.reloadBleHookState()
     }
 
     /**
@@ -278,6 +314,10 @@ class SettingsActivity : ComponentActivity() {
         SettingsState.openGuide = {
             if (backStack.lastOrNull() != BhRoute.Guide) backStack.add(BhRoute.Guide)
         }
+        // BLE「使用须知」入口（2026-11-25，`docs/46` §8）：约定与上面完全同型。
+        SettingsState.openBleGuide = {
+            if (backStack.lastOrNull() != BhRoute.BleGuide) backStack.add(BhRoute.BleGuide)
+        }
         CompositionLocalProvider(LocalBhBackdrop provides backdrop) {
             NavDisplay(
                 backStack = backStack,
@@ -288,6 +328,9 @@ class SettingsActivity : ComponentActivity() {
                 entry<BhRoute.Main> { MainEntry(backdrop = backdrop) }
                 entry<BhRoute.Guide> {
                     GuidePage(onBack = { backStack.removeLastOrNull() })
+                }
+                entry<BhRoute.BleGuide> {
+                    BleGuidePage(onBack = { backStack.removeLastOrNull() })
                 }
             }
         }
@@ -306,7 +349,7 @@ class SettingsActivity : ComponentActivity() {
         // 改为官方 `HorizontalPager` —— 支持左右滑切页；点击切页走 miuix 官方
         // `springAnimateToPage`（弹簧动画），顶栏标题与底栏选中态都直接读
         // `pagerState.currentPage`（Compose State 自动重组，天然双向同步）。
-        val pagerState = rememberPagerState(initialPage = 0, pageCount = { 3 })
+        val pagerState = rememberPagerState(initialPage = 0, pageCount = { 4 })
         val pageScope = rememberCoroutineScope()
         // 【2026-11-21 底栏选中索引：自己维护，解决「跨页抽搐」又不破坏渲染】
         //
@@ -329,8 +372,23 @@ class SettingsActivity : ComponentActivity() {
         LaunchedEffect(pagerState.currentPage) {
             if (!isNavigating) barIndex = pagerState.currentPage
         }
+        // 【2026-11-26 修 bug：点底栏后立刻滑动，指示器卡在旧位置】
+        //
+        // 原因是一个"锁住之后没人解锁对齐"的竞态：
+        //  ① 点底栏 → isNavigating=true、barIndex=目标页，spring 起跑；
+        //  ② 用户在动画途中滑到别的页 → currentPage 连续变化，但被 ① 的锁挡住
+        //     （这正是防抽搐要的）；
+        //  ③ 手势停下 → 这里只把 isNavigating 置回 false，**却没有重新对齐 barIndex**；
+        //  ④ 此时 currentPage 已不再变化 ⇒ 上面那个 LaunchedEffect(currentPage) 不会重跑
+        //     ⇒ 指示器永远停在 ① 的目标页，直到下一次翻页才被纠正。
+        //
+        // 修法：滚动结束（isScrollInProgress 转 false）时**解除锁定 + 强制对齐到已停稳的页**。
+        // 用 `settledPage` 而不是 `currentPage`：前者是"吸附结束后真正落定的页"，
+        // 后者在 fling 过程中可能还会抖一下（官方文档语义如此）。
         LaunchedEffect(pagerState.isScrollInProgress) {
-            if (!pagerState.isScrollInProgress) isNavigating = false
+            if (pagerState.isScrollInProgress) return@LaunchedEffect
+            isNavigating = false
+            barIndex = pagerState.settledPage
         }
         // Step 1 骨架：0.9.4 原生折叠大标题滚动行为（skill usage-patterns.md:72）。
         val scrollBehavior = MiuixScrollBehavior()
@@ -348,9 +406,15 @@ class SettingsActivity : ComponentActivity() {
         // `targetPage` 是「动画正在趋向的目标页」，在 spring 启动瞬间即确定为 2，
         // 过程中不变 ⇒ 指示器只起一次动画，平滑直达。
         // 顶栏标题同步改用它，否则跨页时标题会先闪一下中间页的名字。
+        // 2026-11-25：底栏由三项扩到四项（首页 / BLE / 日志 / 设置，`docs/46` §8），
+        // BLE 插在 index 1 —— 排在「首页」之后、「日志」之前，因为它是与首页同级的**触发源**页面，
+        // 而「日志/设置」是工具页。索引必须与 navItems 顺序严格一致。
         val appBarTitle = when (pagerState.targetPage) {
             0 -> "首页"
-            1 -> "日志"
+            // 2026-11-25 用户指定：顶栏标成「实验性」，底栏仍保持短标签「BLE」（底栏放不下长文案）
+            // 2026-11-29 用户指定：顶栏文案改为「BLE解锁(实验性)」，明确这一页是「解锁」而不是泛 BLE 设置。
+            1 -> "BLE解锁(实验性)"
+            2 -> "日志"
             else -> "设置"
         }
         // Step 2D 问题 1：系统状态栏 / 导航栏**图标明暗**运行时兜底（详见同文件
@@ -447,7 +511,8 @@ class SettingsActivity : ComponentActivity() {
                         val topInset = padding.calculateTopPadding()
                         when (page) {
                             0 -> HomeTab(topInset = topInset)
-                            1 -> LogTab(topInset = topInset)
+                            1 -> BleTab(topInset = topInset)
+                            2 -> LogTab(topInset = topInset)
                             else -> SettingsTab(topInset = topInset)
                         }
                     }
@@ -503,7 +568,17 @@ class SettingsActivity : ComponentActivity() {
                         // 官方 animateToPage 同款：先立即锁定目标 + 置导航标志，再驱动 Pager。
                         isNavigating = true
                         barIndex = index
-                        pageScope.launch { pagerState.springAnimateToPage(index) }
+                        pageScope.launch {
+                            try {
+                                pagerState.springAnimateToPage(index)
+                            } finally {
+                                // 动画正常结束、或**被用户手势打断而抛 CancellationException**，
+                                // 两种情况都必须解锁；否则 isNavigating 会永久为 true，
+                                // 之后所有滑动都不再更新底栏（2026-11-26 修的正是这个竞态）。
+                                isNavigating = false
+                                barIndex = pagerState.settledPage
+                            }
+                        }
                     },
             backdrop = backdrop,
             // 【2026-11-21 回退记录】曾尝试首帧 false、第二帧再 true 以避开 shader 编译，
@@ -522,6 +597,9 @@ class SettingsActivity : ComponentActivity() {
                 AuthDialog()
                 // 2026-11-10：设置页「支持开发」收款码弹窗。
                 DonateDialog()
+                // 2026-11-25（docs/46）：BLE 选车弹窗。必须挂在这里 —— 它用 GlassDialog，
+                // 依赖 Scaffold 提供的 MiuixPopupHost，且 backdrop 不能进录制区。
+                BleDeviceDialog()
                 // 2026-11-21：NFC 触发卡已改为设置页内的**原生玻璃下拉**
                 // （`GlassDropdownPreference`，见 NfcCardPicker.kt），
                 // 原先「点开弹一个自绘单选弹窗」的 `NfcCardPickerDialog` 已删除。
@@ -541,6 +619,8 @@ class SettingsActivity : ComponentActivity() {
      */
     private val navItems = listOf(
         NavigationItem(label = "首页", icon = BhIcons.home),
+        // 2026-11-25（docs/46）：BLE 作为第二个一级目的地，图标自绘（miuix 扩展集无蓝牙图形）
+        NavigationItem(label = "BLE", icon = BhIcons.ble),
         NavigationItem(label = "日志", icon = BhIcons.log),
         // 官方 miuix-icons 扩展集齿轮（Regular 字重）。
         NavigationItem(label = "设置", icon = MiuixIcons.Settings),

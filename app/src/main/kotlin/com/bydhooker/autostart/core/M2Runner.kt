@@ -1,7 +1,5 @@
 package com.bydhooker.autostart.core
 
-import com.bydhooker.autostart.bridge.BridgeContract
-import com.bydhooker.autostart.crypto.WatchRequest
 import com.bydhooker.autostart.model.Credential
 import com.bydhooker.autostart.model.UnlockEvent
 import java.util.concurrent.atomic.AtomicBoolean
@@ -27,30 +25,7 @@ object M2Runner {
     /** 事件级去重窗口（ms）：同一解锁的重复回调 / 多重重载命中。 */
     private const val EVENT_DEDUPE_MS = 2000L
 
-    /** 等待解锁完成的上限（超时兜底下发，不会比旧行为差）。 */
-    private const val AWAIT_UNLOCK_TIMEOUT_MS = 8000L
-
-    /** 门锁字段「已锁」取值（E 路线 rt-result 实测；解锁后变 1）。 */
-    private const val DOOR_LOCK_LOCKED = 2
-
-    /** 信号轮询粒度（ms）：等待期间以 100 ms 检查回执，回执到达后近乎立即下发。 */
-    private const val SIGNAL_POLL_MS = 100L
-
-    /**
-     * 前 N ms 只等回执、不查车况（车况一次约 1 s，会拖慢对回执的响应）。
-     *
-     * 【2026-11-13 16:2x：1500 → 300（架构 C 实测后调整）】
-     * 真机日志（system_server 侧就地执行）：解锁→上电用了 **4863 ms**，其中
-     * 前 1500 ms 是**纯浪费** —— `ReceiptSignal` 靠官方 App 的 `mqttRemoteResult` 钩子置位，
-     * 而 system_server 里根本没有那个宿主进程 ⇒ **回执永远等不到**，只能白等。
-     * 剩下的 3300 ms 才是「车端解锁 → 云端可见 doorLock 2→1」的物理延迟（压不动）。
-     *
-     * 【为什么降到 300 而不是 0】宿主侧（官方 App 进程）回执约 1 s 到达，
-     * 降太快会错过它。但判据本身是 doorLock 变化，回执只是"提前量"，
-     * 而 `awaitUnlockDone` 在每次车况查询之后都会补查一次回执 ⇒ 不会漏。
-     * 实际上**更依赖 doorLock 反而更安全**：回执只说明云端受理，不代表车已解锁。
-     */
-    private const val RECEIPT_ONLY_MS = 300L
+    /** 上一条解锁事件时间戳（Hook 线程写、Hook 线程读；防抖用）。 */
 
     /** 上一条解锁事件时间戳（Hook 线程写、Hook 线程读；防抖用）。 */
     @Volatile private var lastEventTs = 0L
@@ -126,14 +101,12 @@ object M2Runner {
             EventLog.warn("BRIDGE_UNAVAILABLE", "无法连接业务层：请先打开一次比亚迪官方 App")
             return
         }
-        // ① 等「解锁真正完成」——两个信号取先到（2026-11-09 09:00 真机实测驱动）：
-        //    并行版「解锁瞬间立即下发」在车机休眠时被云端受理但车端未执行
-        //    （20 s 内 powerGear 恒为 1），必须先让解锁动作把车机唤醒。
-        //    信号 A：`mqttRemoteResult` 回执（`code=0`，实测解锁后约 1 s 到达）
+        // ① 等「解锁真正完成」——判据与上限抽到 [UnlockAwait]（3.4.11 起 M2 与 BLE 岛共用）：
+        //    信号 A：`mqttRemoteResult` 回执（`code=0`，实测解锁后约 1 s 到达，仅官方 App 宿主有效）
         //    信号 B：车况 `doorLock != 2`（2=已锁；实测解锁后 2→1，约 4~5 s）
         //    超时 8 s 仍未等到 → 兜底下发（不比旧行为差）。
         val t0 = System.currentTimeMillis()
-        val ready = awaitUnlockDone(cred, t0)
+        val ready = UnlockAwait.awaitDone(cred, t0)
         val waitMs = System.currentTimeMillis() - e.ts
         if (ready) {
             // M2 补充文案（`18` §7.1 的 GATE_HIT 是 M1「主驾门开」版）
@@ -144,56 +117,5 @@ object M2Runner {
         // 只看受理（code == "0"），不看执行；受理失败即终止，不重试（G-9）
         if (!CommandSender.sendStart(cred)) return
         CommandSender.verify(cred)
-    }
-
-    /**
-     * 等待解锁真正完成（本事件最多 [AWAIT_UNLOCK_TIMEOUT_MS]）。
-     *
-     * @param startTs 本次解锁的起点（回执到达时间 >= 它即视为「解锁回执」）
-     * @return true = 已确认解锁完成；false = 超时（调用方兜底下发）
-     */
-    private fun awaitUnlockDone(cred: Credential, startTs: Long): Boolean {
-        val deadline = startTs + AWAIT_UNLOCK_TIMEOUT_MS
-        val doorFallbackAt = startTs + RECEIPT_ONLY_MS
-        while (System.currentTimeMillis() < deadline) {
-            // ① 回执信号：100 ms 粒度检查（回执实测约 1 s 到达，是主判据）
-            if (ReceiptSignal.receivedAfter(startTs)) {
-                EventLog.debug("STATUS", "解锁回执已到（code=${ReceiptSignal.lastCode}）")
-                return true
-            }
-            val now = System.currentTimeMillis()
-            if (now < doorFallbackAt) {
-                // 前 4 s 只等信号：车况查询单次约 1 s，若此时去查会把回执响应推迟约 1 s
-                try {
-                    Thread.sleep(SIGNAL_POLL_MS)
-                } catch (_: InterruptedException) {
-                    return false
-                }
-                continue
-            }
-            // ② 回执迟迟不来 → 用门锁状态兜底（实测解锁后 2→1，约 4~5 s）
-            val f = try {
-                WatchRequest.fetchFreshStatus(
-                    cred, BridgeContract.M2_STATUS_MAX_AGE_SEC, pollMs = 200L, maxTries = 2)
-            } catch (_: Throwable) {
-                null
-            }
-            if (f != null) {
-                val age = System.currentTimeMillis() / 1000 - f.timeSec
-                EventLog.debug(
-                    "STATUS",
-                    "等待解锁：age=${age}s，doorLock=${f.doorLockFL}，vehicleState=${f.vehicleState}，powerGear=${f.powerGear}",
-                )
-                if (f.doorLockFL != null && f.doorLockFL != DOOR_LOCK_LOCKED) {
-                    return true
-                }
-            }
-            // 查询期间回执可能已到，立刻补一次检查
-            if (ReceiptSignal.receivedAfter(startTs)) {
-                EventLog.debug("STATUS", "解锁回执已到（code=${ReceiptSignal.lastCode}）")
-                return true
-            }
-        }
-        return false
     }
 }

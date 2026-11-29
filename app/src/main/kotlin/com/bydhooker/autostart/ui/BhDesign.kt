@@ -115,4 +115,38 @@ object BhIcons {
             }
         }.build()
     }
+
+    /**
+     * BLE：标准蓝牙符文（`docs/46` 底栏第 2 项）。
+     *
+     * 【2026-11-26 换图】原来是自己按"竖线 + 两个小三角"手画的，24dp 下渲染成一根细针
+     * （用户反馈「有点丑」）。现改用 Material 官方 `bluetooth` 的原始路径数据：
+     * 竖杆 + 两片翅膀由**同一条轮廓**围成，视觉重量与 home/log 两枚自绘图标接近，
+     * 缩小到 24dp 仍然认得出来。
+     */
+    val ble: ImageVector by lazy {
+        ImageVector.Builder(
+            name = "BhBle", defaultWidth = 24.dp, defaultHeight = 24.dp,
+            viewportWidth = 24f, viewportHeight = 24f,
+        ).apply {
+            path(fill = SolidColor(Color.Black)) {
+                // 外轮廓：从右上起笔，绕竖杆与上下两片翅膀一圈闭合
+                moveTo(17.71f, 7.71f)
+                lineTo(12f, 2f)
+                lineTo(11f, 2f)
+                lineTo(11f, 9.59f)
+                lineTo(6.41f, 5f)
+                lineTo(5f, 6.41f)
+                lineTo(10.59f, 12f)
+                lineTo(5f, 17.59f)
+                lineTo(6.41f, 19f)
+                lineTo(11f, 14.41f)
+                lineTo(11f, 22f)
+                lineTo(12f, 22f)
+                lineTo(17.71f, 16.29f)
+                lineTo(13.41f, 12f)
+                close()
+            }
+        }.build()
+    }
 }

@@ -54,6 +54,72 @@ object BridgeContract {
     /** 选中卡的显示名（仅 UI）。 */
     const val KEY_NFC_SELECTED_NAME = "nfc.selectedName"
 
+    // ---- BLE 接近解锁（docs/46；2026-11-25 新增）----
+    //
+    // 方向与 NFC 一致：**模块 App 写、被注入进程（com.xiaomi.bluetooth）读**。
+    // 键名不加命名空间前缀（沿用 `enabled` 的裁定），但一律带 `ble` 前缀以示归属。
+    // 目标 MAC 是判据（软件层比对），`bleName` 只用于显示，**不得作判据**。
+
+    /** BLE 方案总开关。**独立于 APP 方案的 [KEY_ENABLED]**。默认 false。 */
+    const val KEY_BLE_ENABLED = "bleEnabled"
+
+    /** BLE 解锁后是否继续走上电链（M1/M2）。默认 false。 */
+    const val KEY_BLE_AUTO_POWER = "bleAutoPower"
+
+    /** BLE 自动上电的模式："M1"（开门上电）/ "M2"（解锁上电）。独立于 APP 的 [KEY_MODE]。 */
+    const val KEY_BLE_POWER_MODE = "blePowerMode"
+
+    /**
+     * 息屏解锁是否判定。默认 false。
+     *
+     * 只负责「息屏状态也能解锁」这一件事 —— 判定粒度（单帧/双帧）看 [KEY_BLE_FRAME_MODE]，
+     * 扫插占空比看 [KEY_BLE_BOOST]，三者互相独立（3.5.0 拆分）。
+     */
+    const val KEY_BLE_SCREEN_OFF = "bleScreenOff"
+
+    /**
+     * 解锁判定粒度：**1 = 单帧**（达标一帧即下发），**2 = 双帧**（连续两帧都达标）。
+     * 与屏幕状态无关（3.5.0 起统一，此前是「息屏单帧 / 亮屏双帧」的隐式规则）。默认 [DEF_BLE_FRAME_MODE]。
+     */
+    const val KEY_BLE_FRAME_MODE = "bleFrameMode"
+
+    /** 帧粒度默认值：单帧（用户 2026-11-27 拍板）。 */
+    const val DEF_BLE_FRAME_MODE = 1
+
+    /**
+     * 优化解锁体验：把扫描参数固定为 66/660（= 10% 占空比），并被改写后反复重写。
+     * 与屏幕状态无关（亮屏息屏都一样）。默认 false（沿用系统自己那组值）。
+     */
+    const val KEY_BLE_BOOST = "bleBoost"
+
+    /**
+     * BLE 配置版本号（毫秒时间戳，3.4.12）。
+     *
+     * 【为什么需要】蓝牙进程的 remote prefs 是「只读镜像 + 增量 diff」，一旦漏掉一次
+     * 推送就永久落后（2026-11-27 实测：11-26 23:43 之后 15 小时没收到任何变更，
+     * 一直在用 enter=-79 / pocket=false）。3.4.12 起配置同时落一份文件给蓝牙进程读，
+     * 两侧都带 rev，取 rev 大的那份 —— 谁新用谁，通道自动切换，不会互相覆盖。
+     */
+    const val KEY_BLE_CFG_REV = "bleCfgRev"
+
+    /** 口袋模式：息屏即视为口袋，使用 [KEY_BLE_POCKET_THRESHOLD]。默认 false。 */
+    const val KEY_BLE_POCKET = "blePocket"
+
+    /** 夜间可用：22:00–06:00 息屏继续扫描。默认 false（耗电）。 */
+    const val KEY_BLE_NIGHT = "bleNight"
+
+    /** 亮屏进入阈值（dBm，负数越大越宽松）。默认 [DEF_BLE_SCREEN_THRESHOLD]。 */
+    const val KEY_BLE_SCREEN_THRESHOLD = "bleScreenThreshold"
+
+    /** 口袋进入阈值。默认 [DEF_BLE_POCKET_THRESHOLD]。 */
+    const val KEY_BLE_POCKET_THRESHOLD = "blePocketThreshold"
+
+    /** 目标车 BLE MAC（大写冒号，如 `CC:F2:15:BE:FB:CC`）。空 = 未学习，不判定。 */
+    const val KEY_BLE_MAC = "bleMac"
+
+    /** 目标车显示名（如 `BYD BLE3`）。**仅 UI**。 */
+    const val KEY_BLE_NAME = "bleName"
+
     // ---- 凭据键（裁定 G：设置页 AuthFlow 前移后经桥传入；宿主收到后 Keystore 加密落私有）----
     const val KEY_CRED_WATCH_IMEI = "cred.watchImei"
     const val KEY_CRED_SIGN_TOKEN = "cred.signToken"
@@ -84,6 +150,11 @@ object BridgeContract {
         // NFC（`docs/30` §3.1）：架构 C 下只剩「选项 + 选中卡」，事件键已删
         KEY_NFC_ENABLED, KEY_NFC_MODE, KEY_NFC_SELECTED_AID, KEY_NFC_SELECTED_CID,
         KEY_NFC_SELECTED_NAME,
+        // BLE（`docs/46` §7）
+        KEY_BLE_ENABLED, KEY_BLE_AUTO_POWER, KEY_BLE_POWER_MODE, KEY_BLE_SCREEN_OFF,
+        KEY_BLE_FRAME_MODE, KEY_BLE_BOOST, KEY_BLE_CFG_REV,
+        KEY_BLE_POCKET, KEY_BLE_NIGHT, KEY_BLE_SCREEN_THRESHOLD, KEY_BLE_POCKET_THRESHOLD,
+        KEY_BLE_MAC, KEY_BLE_NAME,
     )
 
     /**
@@ -154,9 +225,27 @@ object BridgeContract {
      */
     const val DEF_VERIFY_TIMEOUT_MS_M2 = 60000
 
+    // ---- BLE 默认值（`docs/46` §7）----
+    /** 亮屏进入阈值：约 2 m 内（实测 2~3 m 为 -60~-70）。 */
+    const val DEF_BLE_SCREEN_THRESHOLD = -62
+    /** 口袋进入阈值：按口袋遮挡约 10 dB 衰减估。 */
+    const val DEF_BLE_POCKET_THRESHOLD = -72
+    /** 退出阈值 = 进入阈值 - 10。**不进桥、不上屏**，只由进阈值推导（防配成"退出比进入严"）。
+     *  3.4.10 由 13 改 10（用户拍板）：13 dB 在走动距离几乎到不了，LOST/DISARM 的
+     *  "确认离开"通道形同虚设（docs/47 §4.5 缺口 A 的根源之一）；10 dB 让走远时更容易
+     *  拿到离开证据，误触发面由 30 s 限频 + 10 min 上电抑制兜底。 */
+    const val BLE_EXIT_DELTA_DB = 10
+    /** 命中窗口：窗内 ≥2 帧且持续 ≥1 s（车广播 0.5~1.6 s/帧，2 帧≈1~3 s）。 */
+    const val BLE_WINDOW_MS = 1000L
+    const val BLE_MIN_HITS = 2
+    /** 两次触发最小间隔：挡"刚解完走到后备箱又解一次"。 */
+    const val BLE_MIN_INTERVAL_MS = 30000L
+    /** 全系比亚迪共用的 128-bit Service UUID（`42 59 44 20 41 55 54 4F` = "BYD AUTO"）—— filter 只认这个。 */
+    const val BLE_BYD_SERVICE_UUID = "42594420-4155-544f-e0a9-e50e24dcca9e"
+
+
     // ---- 作用域宿主（唯一，`15` C-2）----
     const val HOST_PACKAGE = "com.byd.aeri.caranywhere"
-
     /** watch 通道 commandType（探针/车控 App【实测】；宿主 Hook 捕获用）。 */
     const val CMD_UNLOCK = "OPENDOOR"
     const val CMD_ENGINE_START = "RUNENGINENODRIVE"

@@ -39,6 +39,21 @@ object StatusPoller {
 
     @Volatile private var future: ScheduledFuture<*>? = null
 
+    /**
+     * 低于这个剩余预算就不再取帧，直接收窗。
+     *
+     * 【为什么要有（2026-11-29 实车日志）】原实现 `budget = min(剩余, 12 s)`，
+     * 窗口只剩 1 s 时照样发请求 —— `fetchFreshStatus` 里一次 rtRequest + 一次 rtResult
+     * 的最短连接/读取超时是 600/900 ms，预算 1 s 等于**注定超时**，于是每次关窗前都多一条
+     * `NET_TIMEOUT 网络超时，本次不下发`。它没有任何信息量（窗口本来就要关了），
+     * 却和真正的网络故障混在同一个标签里，排查时非常误导。
+     *
+     * 取 2 s：刚好容下一次「request + result」往返（各按最短超时计 0.6/0.9 s）加启动余量；
+     * 再短就不可能在本 tick 内拿到可用帧。窗口收尾这 2 s 即使真命中门开，下发 start
+     * 也来不及，丢掉不损失业务。
+     */
+    private const val MIN_FETCH_BUDGET_MS = 2_000L
+
     @Synchronized
     fun start() {
         if (future != null && future?.isDone == false) return
@@ -72,16 +87,29 @@ object StatusPoller {
             val cred = CredentialVault.current()
             // 预算：本帧最多占 12 s，且不超过窗口剩余 —— 单帧最坏 3 次 HTTP，
             // 不限预算时一次卡顿就能拖掉大半个 60 s 窗口（详见 fetchFreshStatus 注释）
-            val budget = minOf(WindowManager.remainingMs(now), 12_000L)
+            val remain = WindowManager.remainingMs(now)
+            if (remain < MIN_FETCH_BUDGET_MS) {
+                // 收尾这 2 s 拉不出可用帧，硬拉只会打一条必然超时的 NET_TIMEOUT（见常量注释）
+                WindowManager.closeWindow("超时")
+                return
+            }
+            val budget = minOf(remain, 12_000L)
             val frame = source?.fetch(cred, budget) ?: run {
-                EventLog.warn("NET_TIMEOUT", "网络超时，本次不下发")
+                EventLog.warn("NET_TIMEOUT", "取车况超时（本 tick 不判定、不下发）")
                 return // 网络失败不计陈旧（G-9 单次失败不重试）
             }
             val ageLimit = ConfigStore.dataAgeLimitSec.toLong()
             val age = now / 1000 - frame.timeSec
             if (age > ageLimit) {
                 WindowManager.onStaleFrame()
-                EventLog.debug("STATUS", "数据陈旧：age=${age}s（丢弃，不更新边沿）")
+                // 2026-11-25 实车日志里出现过 age=1795620204s：车况时间戳字段为 0 时
+                // 会被算成"从 1970 年至今"。仍按陈旧丢弃（保守，防拿旧帧判门开），
+                // 但单独给出可辨认的日志，否则排查时只会看到一串离谱的数字。
+                if (age > 86_400L) {
+                    EventLog.warn("STATUS", "车况时间戳异常（age=${age}s > 1 天），按陈旧丢弃")
+                } else {
+                    EventLog.debug("STATUS", "数据陈旧：age=${age}s（丢弃，不更新边沿）")
+                }
                 if (WindowManager.staleStreak >= 3 && !WindowManager.awakeCalledThisWindow) {
                     WindowManager.markAwakeCalled()
                     WatchClient.awake(cred)

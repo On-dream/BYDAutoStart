@@ -127,6 +127,40 @@ object ConfigStore {
     @Volatile var nfcSelectedAid: String = ""
         private set
 
+    // ---- BLE 接近解锁（`docs/46` §7；2026-11-25）----
+    //
+    // 与 NFC 同理：每个执行进程各读一份 remote prefs 快照。**默认值以"不改变既有行为"为准**：
+    // 总开关关、自动上电关、夜间关、口袋关；只有「息屏可用」默认开（系统本来就在扫，判定本身零成本）。
+    @Volatile var bleEnabled: Boolean = false
+        private set
+    @Volatile var bleAutoPower: Boolean = false
+        private set
+    @Volatile var blePowerMode: String = "M1"
+        private set
+    /** 息屏解锁：息屏时仍参与判定。默认关。 */
+    @Volatile var bleScreenOff: Boolean = false
+        private set
+
+    /** 解锁判定粒度：1 = 单帧，2 = 双帧（与屏幕状态无关）。默认 [BridgeContract.DEF_BLE_FRAME_MODE]。 */
+    @Volatile var bleFrameMode: Int = BridgeContract.DEF_BLE_FRAME_MODE
+        private set
+
+    /** 优化解锁体验：锁定 66/660（10% 占空比）并被改写后重写。默认关。 */
+    @Volatile var bleBoost: Boolean = false
+        private set
+    @Volatile var blePocket: Boolean = false
+        private set
+    @Volatile var bleNight: Boolean = false
+        private set
+    @Volatile var bleScreenThreshold: Int = BridgeContract.DEF_BLE_SCREEN_THRESHOLD
+        private set
+    @Volatile var blePocketThreshold: Int = BridgeContract.DEF_BLE_POCKET_THRESHOLD
+        private set
+    @Volatile var bleMac: String = ""
+        private set
+    @Volatile var bleName: String = ""
+        private set
+
     @Volatile var windowSeconds: Int = BridgeContract.DEF_WINDOW_SECONDS
         private set
     @Volatile var pollIntervalMs: Int = BridgeContract.DEF_POLL_INTERVAL_MS
@@ -177,6 +211,19 @@ object ConfigStore {
         (all[BridgeContract.KEY_NFC_ENABLED] as? Boolean)?.let { nfcEnabled = it }
         (all[BridgeContract.KEY_NFC_MODE] as? String)?.let { if (it.isNotEmpty()) nfcMode = it }
         (all[BridgeContract.KEY_NFC_SELECTED_AID] as? String)?.let { nfcSelectedAid = it }
+        // BLE（`docs/46`）
+        (all[BridgeContract.KEY_BLE_ENABLED] as? Boolean)?.let { bleEnabled = it }
+        (all[BridgeContract.KEY_BLE_AUTO_POWER] as? Boolean)?.let { bleAutoPower = it }
+        (all[BridgeContract.KEY_BLE_POWER_MODE] as? String)?.let { if (it.isNotEmpty()) blePowerMode = it }
+        (all[BridgeContract.KEY_BLE_SCREEN_OFF] as? Boolean)?.let { bleScreenOff = it }
+        (all[BridgeContract.KEY_BLE_FRAME_MODE] as? Number)?.let { bleFrameMode = it.toInt() }
+        (all[BridgeContract.KEY_BLE_BOOST] as? Boolean)?.let { bleBoost = it }
+        (all[BridgeContract.KEY_BLE_POCKET] as? Boolean)?.let { blePocket = it }
+        (all[BridgeContract.KEY_BLE_NIGHT] as? Boolean)?.let { bleNight = it }
+        (all[BridgeContract.KEY_BLE_SCREEN_THRESHOLD] as? Number)?.let { bleScreenThreshold = it.toInt() }
+        (all[BridgeContract.KEY_BLE_POCKET_THRESHOLD] as? Number)?.let { blePocketThreshold = it.toInt() }
+        (all[BridgeContract.KEY_BLE_MAC] as? String)?.let { bleMac = it }
+        (all[BridgeContract.KEY_BLE_NAME] as? String)?.let { bleName = it }
     }
 
     fun onRemoteChanged(key: String) {
@@ -204,6 +251,22 @@ object ConfigStore {
             BridgeContract.KEY_NFC_ENABLED -> nfcEnabled = asBool(raw) ?: nfcEnabled
             BridgeContract.KEY_NFC_MODE -> nfcMode = asString(raw) ?: "M1"
             BridgeContract.KEY_NFC_SELECTED_AID -> nfcSelectedAid = asString(raw) ?: ""
+            // BLE（`docs/46` §7）
+            BridgeContract.KEY_BLE_ENABLED -> bleEnabled = asBool(raw) ?: bleEnabled
+            BridgeContract.KEY_BLE_AUTO_POWER -> bleAutoPower = asBool(raw) ?: bleAutoPower
+            BridgeContract.KEY_BLE_POWER_MODE -> blePowerMode = asString(raw) ?: "M1"
+            BridgeContract.KEY_BLE_SCREEN_OFF -> bleScreenOff = asBool(raw) ?: bleScreenOff
+            BridgeContract.KEY_BLE_FRAME_MODE ->
+                bleFrameMode = asInt(raw) ?: BridgeContract.DEF_BLE_FRAME_MODE
+            BridgeContract.KEY_BLE_BOOST -> bleBoost = asBool(raw) ?: bleBoost
+            BridgeContract.KEY_BLE_POCKET -> blePocket = asBool(raw) ?: blePocket
+            BridgeContract.KEY_BLE_NIGHT -> bleNight = asBool(raw) ?: bleNight
+            BridgeContract.KEY_BLE_SCREEN_THRESHOLD -> bleScreenThreshold =
+                asInt(raw) ?: BridgeContract.DEF_BLE_SCREEN_THRESHOLD
+            BridgeContract.KEY_BLE_POCKET_THRESHOLD -> blePocketThreshold =
+                asInt(raw) ?: BridgeContract.DEF_BLE_POCKET_THRESHOLD
+            BridgeContract.KEY_BLE_MAC -> bleMac = asString(raw) ?: ""
+            BridgeContract.KEY_BLE_NAME -> bleName = asString(raw) ?: ""
             else -> return
         }
         // 配置键（非凭据）无敏感值，落值便于真机核对类型/取值

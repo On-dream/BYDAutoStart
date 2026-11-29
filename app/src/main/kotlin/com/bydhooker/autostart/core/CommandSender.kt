@@ -175,6 +175,15 @@ object CommandSender {
             if (ok) IslandEvent.TYPE_VERIFY_OK else IslandEvent.TYPE_VERIFY_PENDING,
             wallTs, 0L, "", System.currentTimeMillis() - wallTs,
         )
+        // 车已上电 → 通知 BLE 判定别再重复解锁（仅在本进程跑过 BLE 判定时生效，
+        // 见 BleHitDetector.markPoweredOn 的守卫）。2026-11-26 实车：「车内亮屏又解锁」
+        // 的最后一道闸门，不依赖任何 RSSI 推断。
+        if (ok) {
+            try {
+                BleHitDetector.markPoweredOn()
+            } catch (_: Throwable) {
+            }
+        }
         return ok
     }
 

@@ -33,6 +33,26 @@
     -->
     <uses-sdk tools:overrideLibrary="top.yukonga.miuix.kmp.blur" />
     <uses-permission android:name="android.permission.INTERNET" />
+
+    <!--
+      BLE 接近解锁（docs/46）：**模块 App 侧**要用一次性扫描来「选车 / 测当前强度 / 测口袋强度」。
+      后台判定不依赖这些权限（它跑在 com.xiaomi.bluetooth 进程里，用的是系统自己的扫描）。
+
+      · API 31+：BLUETOOTH_SCAN / BLUETOOTH_CONNECT 是运行时权限，需在 BLE 页首次使用时申请；
+        声明 neverForLocation —— 我们不做位置推断，避免多要一个精确定位权限。
+      · API 26~30：扫描仍按旧口径要求 BLUETOOTH + BLUETOOTH_ADMIN + 精确定位，
+        用 maxSdkVersion=30 限定，不影响新系统。
+    -->
+    <uses-permission android:name="android.permission.BLUETOOTH_SCAN"
+        android:usesPermissionFlags="neverForLocation" />
+    <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
+    <uses-permission android:name="android.permission.BLUETOOTH"
+        android:maxSdkVersion="30" />
+    <uses-permission android:name="android.permission.BLUETOOTH_ADMIN"
+        android:maxSdkVersion="30" />
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION"
+        android:maxSdkVersion="30" />
+
     <!--
       包可见性声明（2026-11-10 新增）：设置页信息卡要显示**比亚迪官方 App 的版本号**，
       需用 PackageManager.getPackageInfo("com.byd.aeri.caranywhere") 查询。

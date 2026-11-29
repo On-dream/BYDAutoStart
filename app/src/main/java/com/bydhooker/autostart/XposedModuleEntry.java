@@ -51,7 +51,19 @@ public class XposedModuleEntry extends XposedModule {
      */
     private static final String TARGET_SYSTEMUI = "com.android.systemui";
 
+    /**
+     * 架构 C 的第四作用域：小米蓝牙扩展（`docs/46`）—— BLE 接近解锁。
+     *
+     * 只做四件事：往系统扫描追加一条 BYD filter、收扫描结果、判阈值、就地下发。
+     * 该进程是 persistent 关键进程，**崩了蓝牙全挂**，所以这里所有 hook 体一律全兜异常。
+     */
+    private static final String TARGET_BT = "com.xiaomi.bluetooth";
+
     private static final java.util.concurrent.atomic.AtomicBoolean ASSEMBLED_SYSUI =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
+
+    /** BLE 装配幂等闸门（onPackageLoaded 可能多次触发）。 */
+    private static final java.util.concurrent.atomic.AtomicBoolean ASSEMBLED_BLE =
             new java.util.concurrent.atomic.AtomicBoolean(false);
     private static volatile boolean sysuiWhitelistHooked = false;
     private static volatile boolean sysuiBusHooked = false;
@@ -160,6 +172,19 @@ public class XposedModuleEntry extends XposedModule {
         if (TARGET_SYSTEMUI.equals(pkg)) {
             Log.i(TAG, "SYSUI_PACKAGE_LOADED|isFirstPackage=" + param.isFirstPackage());
             assembleSystemUI(param);
+            return;
+        }
+
+        // ---- 分支 C：小米蓝牙扩展（BLE 接近解锁，docs/46）----
+        if (TARGET_BT.equals(pkg)) {
+            // 实测该包只有一个进程（ps 核对）；万一以后拆出子进程，只装主进程一套
+            String procBt = processName != null ? processName : readProcCmdline();
+            if (procBt != null && procBt.indexOf(':') >= 0) {
+                Log.i(TAG, "BLE_SUBPROCESS_SKIP|" + procBt);
+                return;
+            }
+            Log.i(TAG, "BLE_PACKAGE_LOADED|process=" + procBt);
+            assembleBleExec(param);
             return;
         }
 
@@ -433,6 +458,51 @@ public class XposedModuleEntry extends XposedModule {
         } catch (Throwable t) {
             // 装配失败只降级，不能影响 tsmclient 自己的刷卡流程
             Log.e(TAG, "NFC_LOCAL_ASSEMBLE_FAIL|" + t.getClass().getName());
+        }
+    }
+
+    /**
+     * 架构 C 第四期：在 `com.xiaomi.bluetooth` 进程装配 **BLE 接近解锁**（`docs/46`）。
+     *
+     * 与 tsmclient 那条同型，差别只有目录与"多做一层 hook 装配"：
+     * 目录用 BT 自己的 dataDir（`/data/user/0/com.xiaomi.bluetooth`，本进程可写）；
+     * 日志/凭据/白盒 so 各存一份（D10 已接受的第五份凭据）。
+     *
+     * 不用 `ModuleBridgeHost` / `RemotePrefs` 单例：那两个带宿主专属语义
+     * （cred.hostRevoked、把设置页拉前台），蓝牙进程里不该触发。
+     */
+    private void assembleBleExec(XposedModuleInterface.PackageLoadedParam param) {
+        if (!ASSEMBLED_BLE.compareAndSet(false, true)) {
+            Log.i(TAG, "BLE_ASSEMBLE_SKIP|already assembled");
+            return;
+        }
+        try {
+            String dataDir = "/data/user/0/" + TARGET_BT;
+            try {
+                if (param != null && param.getApplicationInfo() != null
+                        && param.getApplicationInfo().dataDir != null) {
+                    dataDir = param.getApplicationInfo().dataDir;
+                }
+            } catch (Throwable ignored) {
+            }
+            java.io.File filesDir = new java.io.File(dataDir, "files");
+
+            String moduleApk = null;
+            try {
+                moduleApk = getModuleApplicationInfo().sourceDir;
+            } catch (Throwable ignored) {
+            }
+
+            android.content.SharedPreferences sp =
+                    getRemotePreferences(BridgeContract.INSTANCE.getPrefsGroup());
+
+            com.bydhooker.autostart.hook.ble.BleHookEntry.install(
+                    this, param.getDefaultClassLoader(), sp, filesDir, moduleApk, dataDir);
+            Log.i(TAG, "BLE_ASSEMBLE|dataDir=" + dataDir + "|apk=" + moduleApk
+                    + "|sp=" + (sp != null));
+        } catch (Throwable t) {
+            // 装配失败只降级：BLE 功能不可用，但绝不能影响蓝牙本身
+            Log.e(TAG, "BLE_ASSEMBLE_FAIL|" + t.getClass().getName());
         }
     }
 

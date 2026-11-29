@@ -35,6 +35,9 @@ public final class IslandPayload {
     /** S1 watchdog：复核上限 60 s + 30 s 余量（docs/37 §8.10）。 */
     private static final int S1_WATCHDOG_SEC = 90;
 
+    /** 仅解锁：UNLOCK_SEND 的 watchdog（解锁确认判据上限 8 s + 余量）。 */
+    private static final int UNLOCK_WATCHDOG_SEC = 20;
+
     private IslandPayload() {
     }
 
@@ -50,9 +53,23 @@ public final class IslandPayload {
         boolean s0 = IslandEvent.TYPE_OPEN.equals(type) || IslandEvent.TYPE_REFRESH.equals(type);
         boolean s1 = IslandEvent.TYPE_SEND.equals(type);
         boolean s2 = IslandEvent.TYPE_VERIFY_OK.equals(type);
+        boolean uSend = IslandEvent.TYPE_UNLOCK_SEND.equals(type);
+        boolean uOk = IslandEvent.TYPE_UNLOCK_OK.equals(type);
+        boolean uPending = IslandEvent.TYPE_UNLOCK_PENDING.equals(type);
+        boolean uFail = IslandEvent.TYPE_UNLOCK_FAIL.equals(type);
 
         String anim;
         boolean loop;
+        /**
+         * 岛**胶囊右侧**那行字（bigIslandArea.textInfo.title）。
+         *
+         * 【为什么必须单独一个变量】3.4.11 加解锁类型时只设了 title/content/ticker
+         * （那是通知栏的标题与正文），胶囊右侧仍由 s0/s1/s2 三元表达式推导 ⇒
+         * 解锁类型三个 flag 全 false，落到兜底 "未确认"。
+         * 真机现象：UNLOCK_SEND 时岛显示「未确认」+ 加载圈，用户以为没在做解锁；
+         * UNLOCK_OK 也是「未确认」，看起来像失败。2026-11-27 20:32 截图复现。
+         */
+        String right;
         String title;
         String content;
         String ticker;
@@ -64,6 +81,7 @@ public final class IslandPayload {
             title = "等待开门上电";
             content = "打开主驾门即自动上电";
             ticker = "等待开门";
+            right = "等待开门";
             islandTimeout = windowSeconds > 0 ? windowSeconds : 60;
         } else if (s1) {
             anim = ANIM_SENDING;
@@ -71,13 +89,50 @@ public final class IslandPayload {
             title = "正在上电";
             content = "启动指令已下发，等待车况确认";
             ticker = "正在上电";
+            right = "上电中";
             islandTimeout = S1_WATCHDOG_SEC;
+        } else if (uSend) {
+            // 3.4.11：仅解锁（bleAutoPower 关）——解锁指令下发中
+            anim = ANIM_SENDING;
+            loop = true;
+            title = "正在解锁";
+            content = "解锁指令下发中";
+            ticker = "正在解锁";
+            right = "正在解锁";
+            islandTimeout = UNLOCK_WATCHDOG_SEC;
+        } else if (uOk) {
+            // 判据 = 车端真实执行（回执 code=0 或门锁 2→1），不是云端受理
+            anim = ANIM_OK;
+            loop = false;
+            title = "解锁成功";
+            content = "命中→确认 " + elapsed + " ms";
+            ticker = "解锁成功";
+            right = "解锁成功";
+            islandTimeout = 15;
+        } else if (uPending) {
+            // 冷车"云端受理≠车端执行"的已知场景（UNLOCK_NO_EFFECT）：不谎报成功
+            anim = ANIM_SENDING;
+            loop = false;
+            title = "解锁未确认";
+            content = "已受理，未确认车端执行";
+            ticker = "解锁未确认";
+            right = "未确认";
+            islandTimeout = 15;
+        } else if (uFail) {
+            anim = ANIM_FAIL;
+            loop = false;
+            title = "解锁失败";
+            content = "指令未被受理";
+            ticker = "解锁失败";
+            right = "解锁失败";
+            islandTimeout = 15;
         } else if (s2) {
             anim = ANIM_OK;
             loop = false;
             title = "车辆已上电";
             content = "复核通过（下发后 " + elapsed + " ms）";
             ticker = "车辆已上电";
+            right = "已上电";
             islandTimeout = 15;
         } else {
             anim = ANIM_FAIL;
@@ -85,6 +140,7 @@ public final class IslandPayload {
             title = "上电未确认";
             content = "指令未被受理或车况未确认上电";
             ticker = "上电未确认";
+            right = "未确认";
             islandTimeout = 15;
         }
 
@@ -139,7 +195,7 @@ public final class IslandPayload {
         } else {
             // 含「S0 但没拿到 deadline」的兜底，保证右侧永不空白
             JSONObject rightText = new JSONObject();
-            rightText.put("title", s0 ? "等待开门" : (s1 ? "上电中" : (s2 ? "已上电" : "未确认")));
+            rightText.put("title", right);
             rightText.put("showHighlightColor", true);
             big.put("textInfo", rightText);
         }

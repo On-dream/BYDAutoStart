@@ -33,4 +33,14 @@ sealed interface BhRoute : NavKey {
     /** 「了解本APP」使用说明页（原覆盖层，2026-11-21 改为真二级页）。 */
     @Serializable
     data object Guide : BhRoute
+
+    /**
+     * BLE 解锁「使用须知」二级页（`docs/46` §8）。
+     *
+     * 与 [Guide] 平级、同为二级页：从 BLE 页的「使用须知」行进入。
+     * 不复用 [Guide] 是因为内容与触发源无关（BLE 特有的安全/耗电说明），
+     * 混进「了解本APP」会让主说明越写越长。
+     */
+    @Serializable
+    data object BleGuide : BhRoute
 }

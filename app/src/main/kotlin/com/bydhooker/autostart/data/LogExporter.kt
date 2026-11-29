@@ -92,6 +92,18 @@ object LogExporter {
             }
         }
 
+        // ---- ⑥ 蓝牙扩展侧（BLE 判定与就地执行；需 root）----
+        // 2026-11-25 首次实车测试后新增：BLE 的全部判定/下发都在 com.xiaomi.bluetooth 里，
+        // 不并进导出，用户测完导出一看"什么都没发生"，无法自查。
+        var btRes = HostLogReader.Result(null, HostLogReader.Status.FAILED, "未读取（缺少 Context）")
+        try {
+            btRes = HostLogReader.readBtLog()
+        } catch (t: Throwable) {
+            btRes = HostLogReader.Result(
+                null, HostLogReader.Status.FAILED, "读取异常：" + t.javaClass.simpleName,
+            )
+        }
+
         val sb = StringBuilder(1024 * 64)
         sb.append("BYDAutoStart 日志导出\n")
         sb.append("导出时间：")
@@ -102,12 +114,14 @@ object LogExporter {
         sb.append("设备：").append(Build.MANUFACTURER).append(' ').append(Build.MODEL)
             .append(" / Android ").append(Build.VERSION.RELEASE)
             .append(" (SDK ").append(Build.VERSION.SDK_INT).append(")\n")
-        sb.append("说明：本文件由模块日志页「导出」生成，拼接了 5 段原始日志：")
+        sb.append("说明：本文件由模块日志页「导出」生成，拼接了 6 段原始日志：")
             .append("① 宿主端（官方 App 进程 events.log）；")
             .append("② 模块端（模块 App 进程 events.log，含模块自身事件与 NFC 链路事件）；")
             .append("③ 小米智能卡侧（com.miui.tsmclient 的 events.log：TSM_* 刷卡原始事件 + 就地执行层）；")
             .append("④ **system 侧（system_server 的执行日志 / 三击 Hook 日志，架构 C 起新增）；**")
-            .append("⑤ **超级岛链路（SystemUI 进程的装配 / 事件收发，v3.3.2 起新增）。**")
+            .append("⑤ **超级岛链路（SystemUI 进程的装配 / 事件收发，v3.3.2 起新增）；**")
+            .append("⑥ **蓝牙扩展侧（com.xiaomi.bluetooth 的 events.log：BLE 判定 BLE_FRAME/BLE_HIT、")
+            .append("息屏提档 BLE_BOOST、就地下发 BLE_SEND_OK，v3.4.0 起新增）。**")
             .append("各单文件均不超过 512 KB，超出时更早的内容会被截断并留下标记行。\n")
         if (hostText == null) {
             sb.append("注意：本次**没有读到宿主端日志**，只有模块端部分（原因见下方分段）。\n")
@@ -184,6 +198,24 @@ object LogExporter {
         } else {
             sb.append(sysText)
             if (!sysText.endsWith("\n")) sb.append('\n')
+        }
+        sb.append('\n')
+
+        // ---- ⑥ 蓝牙扩展侧（docs/46）----
+        sb.append("=".repeat(56)).append('\n')
+        sb.append("蓝牙扩展侧日志（com.xiaomi.bluetooth：BLE_FRAME 判定 / BLE_HIT 命中 / BLE_SEND_OK 下发）\n")
+        sb.append("=".repeat(56)).append('\n')
+        val btText = btRes.text
+        if (btText == null) {
+            sb.append("【未导出】读不到蓝牙进程日志（需要 root，或蓝牙扩展尚未被注入）\n")
+            sb.append("原因：").append(btRes.detail.ifBlank { "未知" }).append('\n')
+            sb.append("提示：文件在 /data/user_de/0/com.xiaomi.bluetooth/files/bydhooker/events.log；")
+            sb.append("要让本段有内容，需在 LSPosed 里给本模块勾选「蓝牙」作用域并重启。\n")
+        } else if (btText.isBlank()) {
+            sb.append("【空】文件存在但没有内容（蓝牙扩展还没判过任何帧）。\n")
+        } else {
+            sb.append(btText)
+            if (!btText.endsWith("\n")) sb.append('\n')
         }
         return ExportResult(sb.toString(), hostRes.status, hostRes.detail)
     }

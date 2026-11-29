@@ -200,6 +200,104 @@ object SystemAssetPublisher {
         }
     }
 
+    // ---------------------------------------------------------------- BLE 配置（v3.4.12）
+
+    /**
+     * 蓝牙侧配置目录（BT 进程自己的 files 目录，它读得到；模块 App 靠 su 写）。
+     *
+     * 【为什么要落到这里，而不是继续只靠 remote prefs】
+     * 2026-11-27 实测：`com.xiaomi.bluetooth` 进程里的 remote prefs 是「只读镜像 + 增量 diff」，
+     * 11-26 23:43 之后**一次推送都没收到**，`getAll()` 也一直返回旧值
+     * ⇒ 用户在设置页把阈值改成 -80、口袋阈值 -85、打开口袋模式，蓝牙侧全是旧值，
+     * 表现为「走到车边等几秒才解锁」「改了没反应」，只能重启蓝牙才能救。
+     *
+     * 而 `/data/system/bydhk/config.txt` 那条「root 写文件 → 执行层读文件」的通道
+     * **从来没有出过这个问题**（三击改窗口即时生效）—— 因为它每次都是全量、无 diff。
+     * 所以 BLE 配置照抄这一套：设置页写文件，BT 侧在每次 refresh 时读。
+     */
+    const val BT_CFG_DIR = "/data/user_de/0/com.xiaomi.bluetooth/files/bydhooker"
+
+    /** 蓝牙进程（uid 1002）的属主，读自己目录里的文件。 */
+    private const val BT_UID = "1002"
+
+    @Volatile
+    private var blePending: java.util.concurrent.ScheduledFuture<*>? = null
+
+    @Volatile
+    private var blePendingText: String? = null
+    private val bleLock = Any()
+
+    /** 独立的单线程：BLE 配置发布不能和 system 侧发布会互相阻塞。 */
+    private val bleExec: java.util.concurrent.ScheduledExecutorService =
+        java.util.concurrent.Executors.newSingleThreadScheduledExecutor { r ->
+            Thread(r, "bydhooker-ble-cfg-publish").apply { isDaemon = true }
+        }
+
+    /**
+     * 防抖发布 BLE 配置（滑块拖动会连续写，600 ms 内只发最后一版）。
+     * 文本必须由调用方用当前 UI 状态生成（同 [requestConfigPublish] 的教训）。
+     */
+    fun requestBleConfigPublish(ctx: Context?, text: String, delayMs: Long = 600L) {
+        if (ctx == null) return
+        val app = ctx.applicationContext ?: ctx
+        blePendingText = text
+        synchronized(bleLock) {
+            blePending?.cancel(false)
+            blePending = bleExec.schedule({
+                val latest = blePendingText ?: text
+                try {
+                    publishBleConfigOnly(app, latest)
+                } catch (_: Throwable) {
+                }
+            }, delayMs, TimeUnit.MILLISECONDS)
+        }
+    }
+
+    /**
+     * 只发布 `ble_cfg.txt`。**阻塞**，只能在后台线程。
+     *
+     * 失败必须留证（`BLE_CFG_PUBLISH` 带 error）：否则表现和「改了不生效」完全一样。
+     */
+    fun publishBleConfigOnly(ctx: Context, text: String) {
+        try {
+            val tmpDir = File(ctx.filesDir, TMP_DIR).apply { mkdirs() }
+            val cfg = File(tmpDir, "ble_cfg.txt")
+            cfg.writeText(text, Charsets.UTF_8)
+            val expect = text.toByteArray(Charsets.UTF_8).size
+
+            // 【必须 su -M（2026-11-27 实测）】KernelSU 的 `su` **默认进入调用者的挂载命名空间**，
+            // 而 App 进程里 `/data/user_de/0/com.xiaomi.bluetooth` 并不是蓝牙进程看到的那份。
+            // 于是 `mkdir -p` + `cp` 全都"成功"（退出码 0），文件却落在影子目录里：
+            // 模块日志写"已落盘"，蓝牙侧 `src=prefs` 始终读不到 —— 排查了两小时。
+            // `-M` 强制全局命名空间；`--mount-master` 是同一选项的长名。
+            //
+            // 用 `cat >` 而不是 `cp`：跨 uid/跨 SELinux 域时 cp 会连带权限位，
+            // 重定向则只写内容，后面的 chown/chmod 再统一收拾。
+            val inner = "mkdir -p $BT_CFG_DIR && " +
+                    "cat '${cfg.absolutePath}' > $BT_CFG_DIR/ble_cfg.txt && " +
+                    "chown $BT_UID:$BT_UID $BT_CFG_DIR && chmod 775 $BT_CFG_DIR && " +
+                    "chown $BT_UID:$BT_UID $BT_CFG_DIR/ble_cfg.txt && " +
+                    "chmod 644 $BT_CFG_DIR/ble_cfg.txt && " +
+                    "restorecon -R $BT_CFG_DIR 2>/dev/null; " +
+                    "stat -c %s $BT_CFG_DIR/ble_cfg.txt 2>/dev/null"
+
+            val out = execSu(inner, mountMaster = true)
+            // 校验字节数：退出码 0 不代表内容对（截断/写进影子目录都会是 0）
+            val size = out.text.trim().lines().lastOrNull()?.trim()?.toIntOrNull() ?: -1
+            val flat = text.trim().replace('\n', '|')
+            if (out.ok && size == expect) {
+                EventLog.info("BLE_CFG_PUBLISH", "BLE 配置已落到蓝牙侧（$size B）|$flat")
+            } else {
+                EventLog.error("BLE_CFG_PUBLISH",
+                    "BLE 配置发布失败（蓝牙侧仍用旧值，重启蓝牙可强制重读）|"
+                        + "expect=$expect,got=$size,ok=${out.ok}|$flat|"
+                        + out.text.trim().takeLast(200))
+            }
+        } catch (t: Throwable) {
+            EventLog.error("BLE_CFG_PUBLISH_ERR", t.javaClass.simpleName + ":" + t.message)
+        }
+    }
+
     /**
      * 凭据发布步骤：**无条件先 rm system 侧旧文件**（v3.0.4）。
      *
@@ -271,10 +369,15 @@ object SystemAssetPublisher {
     private class SuResult(val ok: Boolean, val text: String)
 
     /** 执行一条 root 命令，最多等 8 秒。 */
-    private fun execSu(cmd: String): SuResult {
+    /**
+     * @param mountMaster true = `su -M`（KernelSU 的全局挂载命名空间）。
+     *        写蓝牙自己目录**必须**为 true，否则写进 App 的挂载视图（静默成功、对方看不到）。
+     */
+    private fun execSu(cmd: String, mountMaster: Boolean = false): SuResult {
         var p: Process? = null
         return try {
-            p = Runtime.getRuntime().exec(arrayOf("su", "-c", cmd))
+            val argv = if (mountMaster) arrayOf("su", "-M", "-c", cmd) else arrayOf("su", "-c", cmd)
+            p = Runtime.getRuntime().exec(argv)
             val done = p.waitFor(8, TimeUnit.SECONDS)
             if (!done) {
                 SuResult(false, "su 超时")

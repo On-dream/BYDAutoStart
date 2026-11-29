@@ -100,6 +100,19 @@ object WindowManager {
     @Volatile private var lastLockFl: Int? = null
     @Volatile private var lastLockTs: Long = 0L
 
+    /**
+     * **本窗内是否见过「未锁」（锁=1）**。
+     *
+     * 只服务于关窗时的一条判断：`UNLOCK_NO_EFFECT`（"解锁很可能未被车端执行"）原本只看
+     * 「关窗那一刻锁=2」，但车在解锁后**会自动回锁**（2026-11-29 实车：11:43:31 解锁成功、
+     * 11:47:27 车自己回锁 4 min 后），于是"解锁明明生效了"被误报成"未执行"。
+     *
+     * 锁值只有两种：2=已锁 / 1=未锁。本窗内出现过 1 ⇒ 那次解锁一定执行过，
+     * 结束时看到 2 只能说明车又锁上了，不能说明解锁失败。所以它是「误报抑制」，不是新判据：
+     * 没见过 1 时行为与原来完全一致。
+     */
+    @Volatile private var sawUnlockedInWindow = false
+
     fun onUnlock(event: com.bydhooker.autostart.model.UnlockEvent) {
         val now = event.ts
         if (isWindowOpen(now)) {
@@ -128,6 +141,7 @@ object WindowManager {
         windowSource = event.source
         lastLockFl = null
         lastLockTs = 0L
+        sawUnlockedInWindow = false
         EventLog.info("WINDOW_OPEN", "开始 ${ConfigStore.windowSeconds} 秒等待，寻找开门动作")
         IslandReporter.report(
             IslandEvent.TYPE_OPEN, now, windowDeadlineTs, event.source, 0L,
@@ -162,6 +176,8 @@ object WindowManager {
         val src = windowSource
         val lockFl = lastLockFl
         val lockTs = lastLockTs
+        // UNLOCK_NO_EFFECT 的误报抑制依据（见 sawUnlockedInWindow 注释）
+        val sawUnlocked = sawUnlockedInWindow
         windowDeadlineTs = 0L
         alreadySent = false
         lastLf = null
@@ -170,10 +186,32 @@ object WindowManager {
         windowSource = ""
         lastLockFl = null
         lastLockTs = 0L
+        sawUnlockedInWindow = false
         StatusPoller.stop()
         // 15 §3.4：线程池只在窗口期存在。用优雅关池（不打断在途复核）
         NetExecutor.shutdown()
         EventLog.info("WINDOW_CLOSE", reason)
+        // 2026-11-25 实车：BLE 触发的那次解锁「云端受理但车端没执行」，
+        // 窗口 10 s 内当然等不到开门，日志里只有一句 GATE_SKIP「门未开」，
+        // 从现象看不出根因（会误以为是门没开）。这里把"车还锁着"单独说出来。
+        //
+        // 2026-11-29 实车补一条否定条件：车会**自动回锁**。当天 11:43:31 解锁成功、
+        // 锁=1 持续近 4 min，11:47:27 车自己回锁；11:47:50 关窗时锁=2 ⇒ 报
+        // 「解锁很可能未被车端执行」，与事实相反。所以本窗内见过锁=1 时不报，
+        // 只留一条 DEBUG 说明"看到过、不是没生效"，否则下次排查会以为漏了日志。
+        if (!sent && reason == "超时" && lockFl == 2) {
+            if (sawUnlocked) {
+                EventLog.debug(
+                    "UNLOCK_NO_EFFECT",
+                    "关窗时车为锁定态，但本窗内出现过锁=1（解锁已执行，之后车自动回锁）→ 不判失败",
+                )
+            } else {
+                EventLog.warn(
+                    "UNLOCK_NO_EFFECT",
+                    "窗口超时时车仍为锁定态：上一条解锁很可能未被车端执行（云端受理≠执行，冷车唤醒慢时常见）",
+                )
+            }
+        }
         if (!sent) {
             // 未下发就关窗（窗口超时 / 数据陈旧 / 未开门）：切 S3「上电未确认」，
             // 短展示后退出。用户定稿 S3 要覆盖 SEND_FAIL / VERIFY_PENDING / 窗口未命中。
@@ -244,6 +282,8 @@ object WindowManager {
         if (fl == null) return
         lastLockFl = fl
         lastLockTs = ts
+        // 锁=1（未锁）出现过一次就够：解锁已执行，之后车回锁也不能推翻这个事实
+        if (fl == 1) sawUnlockedInWindow = true
     }
 
     fun onStaleFrame() {

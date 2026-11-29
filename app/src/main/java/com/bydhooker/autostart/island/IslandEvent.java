@@ -37,6 +37,17 @@ public final class IslandEvent {
     /** 窗口关闭/未命中，立即收岛。 */
     public static final String TYPE_CLOSE = "CLOSE";
 
+    // ---- 仅解锁（3.4.11）：bleAutoPower 关闭时，BLE 解锁自身的岛反馈 ----
+    // 自动上电开启时仍走 OPEN→SEND→VERIFY_OK 序列，这 4 个类型不会被发出。
+    /** 下发解锁指令前（car_loading 循环）。 */
+    public static final String TYPE_UNLOCK_SEND = "UNLOCK_SEND";
+    /** 车端真实执行确认（回执 code=0 或门锁 doorLock 2→1，判据与 M2 上电前等待相同）。 */
+    public static final String TYPE_UNLOCK_OK = "UNLOCK_OK";
+    /** 已受理但上限内未确认车端执行（冷车"受理≠执行"的已知场景，不谎报成功）。 */
+    public static final String TYPE_UNLOCK_PENDING = "UNLOCK_PENDING";
+    /** 云端未受理。 */
+    public static final String TYPE_UNLOCK_FAIL = "UNLOCK_FAIL";
+
     /**
      * 【非岛事件】解锁了但车没上电、车还锁着没锁上 —— 要留一条**常驻通知**提醒。
      *
