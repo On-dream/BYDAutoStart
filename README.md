@@ -11,6 +11,7 @@
 | **三击电源键** | `system_server` | Hook HyperOS 的多击计数，把「三击」映射为「解锁 + 按模式上电」 |
 | **官方 App 解锁** | 官方 App 进程 | Hook 车控指令收口，捕获解锁指令 |
 | **NFC 刷卡** | 小米智能卡进程 | 监听车钥匙卡刷卡事件，按选定的卡匹配 |
+| **BLE 接近解锁** | 小米系统蓝牙进程 | 检测到自己的车的蓝牙广播、信号达标即解锁，可选继续上电 |
 
 
 ## 两种上电模式
@@ -27,6 +28,7 @@
 - **root + LSPosed**（libxposed API 102）
 - 官方 App `com.byd.aeri.caranywhere` 已安装并登录
 - 小米智能卡 `com.miui.tsmclient`（NFC 触发需要）
+- 小米系统蓝牙 `com.xiaomi.bluetooth`（BLE 触发需要）
 - ABI：arm64-v8a
 
 ## Need help
@@ -34,13 +36,14 @@
 我手上只有小米手机，所以这个模块**只适配并在小米设备上验证过**，
 其他品牌（一加、OPPO、vivo、原生 Android 等）没有测试条件，也不敢保证能跑。
 
-需要说明的是，下面三块都贴着小米系统的实现走，换品牌基本要重做：
+需要说明的是，下面几块都贴着小米系统的实现走，换品牌基本要重做：
 
 | 功能 | 依赖的系统钩子 |
 |---|---|
-| 三击电源键 | HyperOS 的多击计数（`getMiuiMaxMultiPressCount` / `triggerTripleClick`） |
+| 三击电源键 | HyperOS 的多击计数（`getMiuiMaxMultiPressCount` / `triggerMultiPress`） |
 | NFC 刷卡 | 小米智能卡 `com.miui.tsmclient` 的刷卡事件与 `CardInfoManager` |
-| 状态提示 | 小米超级岛 |
+| BLE 接近解锁 | 小米系统蓝牙 `com.xiaomi.bluetooth` 的扫描 filter 与扫描回调 |
+| 状态提示 | 小米超级岛（HyperOS3 / 4 两代焦点通知实现不同） |
 
 **欢迎有能力的开发者把它适配到别的机型**。提 PR 就行（`main` 受保护，需要走 Pull Request）。
 提交时请附上这些信息，能省很多来回：
@@ -75,23 +78,23 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 ## 首次使用
 
 1. 安装 APK，在 LSPosed 中启用模块。
-2. 作用域勾选三项：比亚迪官方 App、小米智能卡，以及**系统（`system`）**——不是 `android`，填错会静默失效。
-3. **重启手机**。`system_server` 里的 Hook 只在开机注入时生效，覆盖安装不会替换。
+2. 作用域勾选：比亚迪官方 App、小米智能卡、小米系统蓝牙，以及**系统（`system`）**——不是 `android`，填错会静默失效。BLE 触发必须勾上小米系统蓝牙。
+3. **重启手机**。三击、BLE、超级岛的 Hook 分别在 `system_server` / 蓝牙进程 / SystemUI 中，覆盖安装不会替换已加载的 dex；改过 BLE 配置也要重启或关开一次蓝牙才生效。
 4. 打开官方 App，在模块内完成扫码授权（凭据只存在本机）。
-5. 设置页选择触发方式、模式；NFC 触发需先选一张钥匙卡。
+5. 设置页选择触发方式、模式；NFC 触发需先选一张钥匙卡，BLE 触发需先在 BLE 页选车并调阈值。
 
 ## 目录结构
 
 ```
 app/src/main/kotlin/com/bydhooker/autostart/
-├── core/     状态机、窗口、车况轮询、凭据库、指令下发
+├── core/     状态机、窗口、车况轮询、凭据库、BLE 判定、指令下发
 ├── crypto/   内外层加密、白盒表、watch 请求构造
 ├── bridge/   跨进程契约与 Remote Preferences
-├── data/     日志读取、root shell、导出
-└── ui/       Miuix/Compose 界面（首页 / 设置 / 日志 / 授权）
+├── data/     日志读取、root shell、蓝牙扫描与导出
+└── ui/       Miuix/Compose 界面（首页 / BLE / 设置 / 日志 / 授权）
 app/src/main/java/com/bydhooker/autostart/
 ├── XposedModuleEntry.java   入口
-├── hook/                    官方 App、system_server、tsmclient 三处 Hook
+├── hook/                    官方 App、system_server、tsmclient、蓝牙四处 Hook
 ├── exec/                    在宿主进程就地执行所需的最小运行时
 └── wake/                    ContentProvider 通道
 app/src/main/assets/         白盒密钥表、自检样本、收款码
@@ -101,4 +104,4 @@ app/src/main/jniLibs/        白盒 JNI so（arm64-v8a）
 
 ## 许可证
 
-[GPL-3.0](LICENSE)。`main` 分支受保护，禁止直接推送，所有改动走 Pull Request。
+[GPL-3.0](LICENSE)。`main` 分支设有保护规则：禁止强推、禁止删除分支；外部贡献请走 Pull Request。
