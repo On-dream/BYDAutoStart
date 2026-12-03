@@ -123,8 +123,63 @@ android {
         // 4.0.2（2026-11-29）：LOST 失联计时起点回退到「最后听到车」的时刻（lostSince = now - gap）。
         //   原来记成"沉默后首帧"的时刻 ⇒ 沉默 2 h 39 min 后进门那一帧 lostMs=0，
         //   出口 b(≥120 s)/c(≥30 min) 都不满足，既不触发也不复位，要解锁还得再等 2 分钟。
-        versionCode = 402
-        versionName = "4.0.2"
+        // 4.0.3（2026-11-29）：BLE 注入点改为**候选名表 + 顺序探测**（BleTargets），支持 HyperOS 3。
+        //   OS3 把 ble.app 包重新混淆了一遍且是重写：o0→R5、$e→顶层 h6、MiuiScanManagerV2 整个类
+        //   拆进 MiuiFastConnectService、屏幕接收器变成独立 O4、isAllowScan 取消。原来 5 个点全 MISS
+        //   ⇒ 收不到任何车广播（绝对静默）。新增 BLE_LOCATOR 一行日志记录本机实际命中的类名；
+        //   ble.ready 同步扩写；OS3 缺 restartThirdPartAppScan / isAllowScan 按降级处理（不假装成功）。
+        // 4.0.4（2026-11-29）：BLE_LOCATOR 行内字段重排 —— fingerprint 从行首挪到行尾。
+        //   原因：fingerprint 以 `sdk=` 开头，EventLog.SENSITIVE 的 `dk` 关键字无边界，
+        //   命中后把值一路掩到行尾 ⇒ 4.0.3 装机实测整行只剩「命中|sdk=***」，定位信息全丢。
+        //   只动日志顺序，判定与 hook 行为零变化。
+        // 4.0.5（2026-11-29）：版本指纹字段名 sdk= → api=。
+        //   `EventLog.SENSITIVE` 的 `dk` 关键字无边界 ⇒ 命中 `sdk=` 后把值吃到行尾，
+        //   连带后面的 `os=` 一起消失（4.0.3 整行只剩「命中|sdk=***」，4.0.4 只救回前半段）。
+        //   改名后掩码不再命中，`api=37|os=CP2A...` 完整可见。
+        // 4.1.0（2026-11-30）：方案乙 —— 框架锚点定位（BleAnchorHook），不再依赖混淆名。
+        //   背景：用户机 25019PNF3C（OS3 / BP2A.250605.031.A3）上甲的三个候选名全 MISS，
+        //   5 个点只挂上 MiuiFastConnectService ⇒ 零帧、绝对静默。已出现三套互不相同的
+        //   R8 混淆代号（OS4 / xuanyuan OS3 / 该机 OS3），候选表追不完。
+        //   做法：甲的 filter/scan 任一 MISS 时，挂框架公有 API
+        //   `BluetoothLeScanner#startScan(List,ScanSettings,ScanCallback)`：
+        //   ① filter 从入参改写（比原地改小米的集合更干净，不污染别家）；
+        //   ② 回调取 arg2 运行时类挂 onScanResult（与甲共用去重表，绝不重复挂）；
+        //   ③ 会话身份靠"类型形状"判定（`(Z)List` 或「无参 List + 无参 ScanSettings」），
+        //      判不出就不加 filter，宁可不工作也不污染别家扫描。
+        //   另加 `MiuiFastConnectService` 生命周期 hook 取 Context（OS3 上屏幕接收器 MISS 时
+        //   就绪标记写不出来，BLE 页一直显示未就绪），以及 `anchor.force` 排障开关。
+        //
+        // 4.1.1：Context 改为「沿宿主对象引用找」+ 自持亮灭屏广播，不再依赖任何混淆名。
+        //   背景：用户机 `25019PNF3C`（OS3）上生命周期 hook 全挂上了但**一次都没被调用**
+        //   （进程早已跑起来），`BLE_READY` 恒为 `hookReady=false|raw=null`、
+        //   屏幕广播两个候选（`O4`/`MiuiScanManagerV2$d`）也不存在。
+        // 4.7.2（2026-12-01）：离开确认改单帧（EXIT_CONFIRM_FRAMES 2 → 1）。
+        // 4.7.3（2026-12-01）：离车落锁断帧门槛 20 s → 15 s（BLE_LOCK_GAP_MS）。
+        // 4.7.5（2026-12-01）：断帧回调 18 s；计时器加 BLE_LOCK_TICK / BLE_LOCK_SCHED_FAIL；
+        //   修「自定义落锁阈值只改日志、不参与判定」（BleHitDetector 改走 BleConfig.exitFor）；
+        //   buildBleConfigText 补 bleLockCustom / bleLockThreshold 两个键。
+        // 4.8.0（2026-12-01）：删除「双帧解锁」（判定恒单帧，配套 UI / 配置键一并移除）；
+        //   「BLE解锁自动上电」卡挪到离车落锁卡上方；「落锁时关闭空调」改名「落锁下电」。
+        // 4.8.1（2026-12-01）：落锁复核拆成「门锁 6 s / 下电 12 s」两个预算、间隔 2 s，
+        //   并挪到独立线程 BYDHK-BLE-VERIFY（原来同步跑在 EXEC 上会占着 IN_FLIGHT 丢解锁）。
+        // 4.9.0（2026-12-01）：落锁 / 落锁下电的超级岛 + 留存通知（docs/53）。
+        // 4.9.1（2026-12-01）：失败态岛的胶囊右侧改为具体失败种类（原来只写"失败"）。
+        // 4.9.2（2026-12-01）：使用须知页刷新（补离车落锁/落锁下电/岛与通知，并同步文案源文件）。
+        // 4.9.3（2026-12-01）：使用须知文案按用户手改的 ble-guide-copy.txt 回填（文案精简）。
+        // 4.9.4（2026-12-02）：解锁后窗口期内禁止落锁（A）；onUnlocked 只在投递成功时调用（G）。
+        // 4.9.5（2026-12-02）：安静期内 exit 不作数（下沉到状态机，保留 TRIGGERED）；gap 不抑制。
+        // 4.9.6/4.9.7（2026-12-02~03）：车况卡片加 EPB / forehold 两行 —— **已于 4.9.8 回退**
+        //   （实测这两个字段不随驻车状态变化，恒为 0，无信息量）。
+        // 4.9.8（2026-12-03）：回退上述两版，代码 == v4.9.5。
+        // 5.0.0（2026-12-03）：日志瘦身（docs/55 §6；用户指定进大版本）——
+        //   ① 单文件上限 512 → 256 KB，触顶裁剪保留 128 KB；
+        //   ② DEBUG/INFO 改由专属 IO 线程串行落盘，触顶裁剪不再压蓝牙扫描回调线程；
+        //      WARN/ERROR 过同一队列但等落盘（保顺序 + 保住崩溃前最后一条）；
+        //   ③ 装配期探针成功日志按 `hook.sig` 跨启动去重（内容没变就不再写）；
+        //   ④ 配置回显 20 行/次冷启动合并成 1 行；
+        //   ⑤ boost 关闭时 `enforce()` 稳态直接返回，不再每次亮灭屏查 settings + 写 SKIP。
+        versionCode = 500
+        versionName = "5.0.0"
 
 
         // 体积（2026-11-23）：只保留 arm64-v8a。

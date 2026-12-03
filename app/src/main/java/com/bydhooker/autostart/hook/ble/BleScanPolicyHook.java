@@ -39,7 +39,10 @@ import io.github.libxposed.api.XposedInterface;
  * 【为什么还要留着 isMiCarScan / isAllowScan 的 hook】
  * ① 它是本进程**唯一能稳定拿到真实 Context 与 MiuiScanManagerV2 实例**的入口
  *    （写 Settings.Global 与 restartThirdPartAppScan 都要用到）；
- * ② `isAllowScan()` 仍然是「夜间可用」的实现点（夜间恒 true，避免停扫）。
+ * ② `isAllowScan()` 是「夜间不停扫」的唯一实现点，两个条件任一成立就返回 true：
+ *    · 用户开了「夜间可用」（`wantNightScan`，整夜扫）；
+ *    · **我们正处在一个自己开的 BLE 会话里**（`TRIGGERED`，4.4.0 新增）——
+ *      否则 22:00 系统停扫会让"帧断"被误判成"人走了"，半夜开车时误落锁。
  * 3.5.1 起这两处**不再**顺带对账扫描参数（用户要求去掉实时检测）。
  *
  * 【恢复】Settings 是持久化的：若进程被杀，66/660 会跨重启残留。
@@ -51,8 +54,34 @@ import io.github.libxposed.api.XposedInterface;
  */
 public final class BleScanPolicyHook {
 
-    private static final String CLS_MGR = "com.android.bluetooth.ble.app.MiuiScanManagerV2";
-    private static final String CLS_RCV = "com.android.bluetooth.ble.app.MiuiScanManagerV2$d";
+    /**
+     * 三个策略 hook 的实际命中类名（装配日志 / `ble.ready` 用；空串 = 没挂上）。
+     *
+     * 【为什么不再写死类名】OS4 的宿主是 `MiuiScanManagerV2` + 其内部类 `$d`；
+     * OS3 整个类没了，扫描编排搬进 `MiuiFastConnectService`，接收器是独立的 `O4`。
+     * 见 {@link BleTargets}。**`isAllowScan` 在 OS3 上不存在**（夜间停扫机制被取消），
+     * 那里记为 SKIP 而非 MISS。
+     */
+    private static volatile String sMgrHit = "";
+    private static volatile String sRcvHit = "";
+    private static volatile boolean sAllowHit;
+    private static volatile boolean sMiCarHit;
+
+    public static String mgrHitClass() {
+        return sMgrHit;
+    }
+
+    public static String rcvHitClass() {
+        return sRcvHit;
+    }
+
+    public static boolean allowScanHooked() {
+        return sAllowHit;
+    }
+
+    public static boolean miCarScanHooked() {
+        return sMiCarHit;
+    }
 
     /**
      * 「优化解锁体验」的目标扫描参数：窗口 66 ms / 周期 660 ms = **10% 占空比**。
@@ -74,6 +103,17 @@ public final class BleScanPolicyHook {
     /** 累计写入次数，仅用于诊断（第 1 次 = 首次施加，之后 = 屏幕切换后重新施加）。 */
     private static volatile int sRewriteCount;
 
+    /** 上一次 [enforce] 看到的「优化解锁体验」开关状态（变化时重置对账闸门）。 */
+    private static volatile boolean sLastWant;
+
+    /**
+     * 开关关着时本进程是否已完成那「唯一一次」残留对账（2026-12-03）。
+     *
+     * 目的：把「每次亮灭屏都查 settings + 落一条 SKIP 日志」（实测 216 次/天）
+     * 压到「装配那次 + 开关状态变化那次」。见 [enforce] 内的说明。
+     */
+    private static volatile boolean sOffReconciled;
+
     /** 捕获到的 MiuiScanManagerV2 实例（恢复/重启扫描要用）。 */
     private static volatile Object sMgr;
     private static volatile boolean sOrigLoaded;
@@ -88,6 +128,7 @@ public final class BleScanPolicyHook {
         hookIsMiCarScan(xi, cl);
         hookIsAllowScan(xi, cl);
         hookScreenReceiver(xi, cl);
+        hookServiceCtx(xi, cl);
         // 装配即对账：① 优化开着 → 立刻锁 66/660；② 优化已关但残留着 66/660 → 恢复原值。
         // 3.5.1 起这是"蓝牙进程启动"这一瞬间的唯一一次对账，不再有定时器。
         try {
@@ -99,143 +140,191 @@ public final class BleScanPolicyHook {
     // ---------------- 息屏提档 ----------------
 
     private static void hookIsMiCarScan(XposedInterface xi, ClassLoader cl) {
-        try {
-            Class<?> cls = cl.loadClass(CLS_MGR);
-            Method target = null;
-            for (Method m : cls.getDeclaredMethods()) {
-                if ("isMiCarScan".equals(m.getName()) && m.getParameterTypes().length == 0
-                        && m.getReturnType() == boolean.class) {
-                    target = m;
-                    break;
-                }
-            }
-            if (target == null) {
-                BleEnv.warn("BLE_HOOK_MISS", "isMiCarScan() 未找到（息屏提档不可用）");
+        StringBuilder tried = new StringBuilder();
+        for (final String cn : BleTargets.managers()) {
+            if (tried.length() > 0) tried.append(',');
+            tried.append(BleTargets.shortName(cn));
+            try {
+                Class<?> cls = cl.loadClass(cn);
+                Method target = findBoolNoArg(cls, "isMiCarScan");
+                if (target == null) continue;   // 类在但没这个方法 → 试下一个候选
+                target.setAccessible(true);
+                xi.hook(target).intercept(new XposedInterface.Hooker() {
+                    @Override
+                    public Object intercept(XposedInterface.Chain chain) throws Throwable {
+                        Object self = chain.getThisObject();
+                        if (self instanceof Context) {
+                            // OS3 的宿主是 Service（MiuiFastConnectService）：它本身就是真实 Context，
+                            // 比反射字段更可靠 —— 正是"装配期拿不到 Context"的解法。
+                            BleEnv.attach((Context) self, null);
+                        } else {
+                            attachFromMgr(self);
+                        }
+                        sMgr = self;
+                        sMiCarHit = true;
+                        // 3.5.1：这里**不再**顺带对账扫描参数（用户要求去掉实时检测/改写），
+                        // 保留 hook 只为拿到宿主实例（restartThirdPartAppScan 要用）。
+                        return chain.proceed();
+                    }
+                });
+                sMgrHit = cn;
+                BleEnv.log("BLE_HOOK_OK", "息屏提档已挂：isMiCarScan()@" + cn
+                        + "|试过=" + tried + "|" + BleTargets.fingerprint());
                 return;
+            } catch (Throwable t) {
+                // 试下一个候选
             }
-            target.setAccessible(true);
-            xi.hook(target).intercept(new XposedInterface.Hooker() {
-                @Override
-                public Object intercept(XposedInterface.Chain chain) throws Throwable {
-                    sMgr = chain.getThisObject();
-                    attachFromMgr(sMgr);
-                    // 3.5.1：这里**不再**顺带对账扫描参数（用户要求去掉实时检测/改写），
-                    // 保留 hook 只为拿到 MiuiScanManagerV2 实例（restartThirdPartAppScan 要用）。
-                    return chain.proceed();
-                }
-            });
-            BleEnv.log("BLE_HOOK_OK", "息屏提档已挂：isMiCarScan()");
-        } catch (Throwable t) {
-            BleEnv.warn("BLE_HOOK_MISS", "isMiCarScan 失败：" + t.getClass().getSimpleName());
         }
+        BleEnv.warn("BLE_HOOK_MISS", "isMiCarScan() 全部候选失败（息屏提档不可用）|试过="
+                + tried + "|" + BleTargets.fingerprint());
+    }
+
+    /** 找「无参 + 返回 boolean + 指定名字」的方法（`isMiCarScan` / `isAllowScan` 都是这个形状）。 */
+    private static Method findBoolNoArg(Class<?> cls, String name) {
+        for (Method m : cls.getDeclaredMethods()) {
+            if (name.equals(m.getName()) && m.getParameterTypes().length == 0
+                    && m.getReturnType() == boolean.class) {
+                return m;
+            }
+        }
+        return null;
     }
 
     // ---------------- 夜间续扫 ----------------
 
     private static void hookIsAllowScan(XposedInterface xi, ClassLoader cl) {
-        try {
-            Class<?> cls = cl.loadClass(CLS_MGR);
-            Method target = null;
-            for (Method m : cls.getDeclaredMethods()) {
-                if ("isAllowScan".equals(m.getName()) && m.getParameterTypes().length == 0
-                        && m.getReturnType() == boolean.class) {
-                    target = m;
-                    break;
-                }
-            }
-            if (target == null) {
-                BleEnv.warn("BLE_HOOK_MISS", "isAllowScan() 未找到（夜间可用不可用）");
-                return;
-            }
-            target.setAccessible(true);
-            xi.hook(target).intercept(new XposedInterface.Hooker() {
-                @Override
-                public Object intercept(XposedInterface.Chain chain) throws Throwable {
-                    sMgr = chain.getThisObject();
-                    attachFromMgr(sMgr);
-                    try {
-                        if (BleConfig.INSTANCE.wantNightScan()) return Boolean.TRUE;
-                    } catch (Throwable ignored) {
+        StringBuilder tried = new StringBuilder();
+        for (String cn : BleTargets.managers()) {
+            if (tried.length() > 0) tried.append(',');
+            tried.append(BleTargets.shortName(cn));
+            try {
+                Class<?> cls = cl.loadClass(cn);
+                Method target = findBoolNoArg(cls, "isAllowScan");
+                if (target == null) continue;
+                target.setAccessible(true);
+                xi.hook(target).intercept(new XposedInterface.Hooker() {
+                    @Override
+                    public Object intercept(XposedInterface.Chain chain) throws Throwable {
+                        Object self = chain.getThisObject();
+                        if (self != null && sMgr == null) {
+                            sMgr = self;
+                            if (self instanceof Context) BleEnv.attach((Context) self, null);
+                            else attachFromMgr(self);
+                        }
+                        try {
+                            if (BleConfig.INSTANCE.wantNightScan()) return Boolean.TRUE;
+                            // 【4.4.0 会话内夜间续扫】没有开「夜间可用」时，系统 22:00 会停掉
+                            // 第三方扫描。如果此时我们正处在一个**自己开的 BLE 会话**里
+                            // （TRIGGERED = 我们解过锁、还没落锁），停扫会让"帧断"被误判成
+                            // "人走了" → 半夜开车时误落锁（开了落锁下电更糟）。
+                            //
+                            // 所以：只在"会话未结束"时续扫，锁完/复位后本方法立刻返回 false，
+                            // 系统该停还是停 —— 不改夜间省电原则，只多扫"这趟车"。
+                            //
+                            // 用户 2026-12-01 明确：不加上限（在车里坐一夜就一直扫）。
+                            if (com.bydhooker.autostart.core.BleHitDetector.INSTANCE
+                                    .currentState()
+                                    == com.bydhooker.autostart.core.BleHitDetector.State.TRIGGERED) {
+                                return Boolean.TRUE;
+                            }
+                        } catch (Throwable ignored) {
+                        }
+                        Object r = chain.proceed();
+                        // 3.5.1：不再在这里对账扫描参数（夜间判定是系统周期性调用的，
+                        // 拿它当对账时机等于"实时检测"，用户明确不要）。只剩夜间续扫语义。
+                        return r;
                     }
-                    Object r = chain.proceed();
-                    // 3.5.1：不再在这里对账扫描参数（夜间判定是系统周期性调用的，
-                    // 拿它当对账时机等于"实时检测"，用户明确不要）。只剩夜间续扫语义。
-                    return r;
-                }
-            });
-            BleEnv.log("BLE_HOOK_OK", "夜间续扫已挂：isAllowScan()");
-        } catch (Throwable t) {
-            BleEnv.warn("BLE_HOOK_MISS", "isAllowScan 失败：" + t.getClass().getSimpleName());
+                });
+                sAllowHit = true;
+                BleEnv.log("BLE_HOOK_OK", "夜间续扫已挂：isAllowScan()@" + cn
+                        + "|试过=" + tried + "|" + BleTargets.fingerprint());
+                return;
+            } catch (Throwable t) {
+                // 试下一个候选
+            }
         }
+        // OS3 起小米取消了夜间停扫机制（`isAllowScan` 在整个 APK 字符串里出现 0 次），
+        // 因此这里是 SKIP 而不是 MISS：没有停扫就不需要"续扫"，功能上等价。
+        BleEnv.log("BLE_HOOK_SKIP", "isAllowScan() 无此机制，夜间续扫跳过（OS3 起取消停扫）|试过="
+                + tried + "|" + BleTargets.fingerprint());
     }
 
     // ---------------- 屏幕状态 ----------------
 
     private static void hookScreenReceiver(XposedInterface xi, ClassLoader cl) {
-        try {
-            Class<?> cls = cl.loadClass(CLS_RCV);
-            Method target = null;
-            for (Method m : cls.getDeclaredMethods()) {
-                if ("onReceive".equals(m.getName())) {
-                    Class<?>[] ps = m.getParameterTypes();
-                    if (ps.length == 2 && Context.class.isAssignableFrom(ps[0])
-                            && Intent.class.isAssignableFrom(ps[1])) {
-                        target = m;
-                        break;
+        StringBuilder tried = new StringBuilder();
+        for (final String cn : BleTargets.receivers()) {
+            if (tried.length() > 0) tried.append(',');
+            tried.append(BleTargets.shortName(cn));
+            try {
+                Class<?> cls = cl.loadClass(cn);
+                Method target = null;
+                for (Method m : cls.getDeclaredMethods()) {
+                    if ("onReceive".equals(m.getName())) {
+                        Class<?>[] ps = m.getParameterTypes();
+                        if (ps.length == 2 && Context.class.isAssignableFrom(ps[0])
+                                && Intent.class.isAssignableFrom(ps[1])) {
+                            target = m;
+                            break;
+                        }
                     }
                 }
-            }
-            if (target == null) {
-                BleEnv.warn("BLE_HOOK_MISS", "屏幕广播接收器未找到（退化为 isInteractive 轮询口径）");
-                return;
-            }
-            target.setAccessible(true);
-            xi.hook(target).intercept(new XposedInterface.Hooker() {
-                @Override
-                public Object intercept(XposedInterface.Chain chain) throws Throwable {
-                    boolean screenToggled = false;
-                    try {
-                        // 这个入参是**真实 Context**，也是本进程最可靠的 Context 来源之一
-                        // （装配期 currentApplication() 常为 null）。attach 内部会顺手补写就绪标记。
-                        Object a0 = chain.getArg(0);
-                        if (a0 instanceof Context) {
-                            BleEnv.attach((Context) a0, null);
+                if (target == null) continue;
+                target.setAccessible(true);
+                xi.hook(target).intercept(new XposedInterface.Hooker() {
+                    @Override
+                    public Object intercept(XposedInterface.Chain chain) throws Throwable {
+                        boolean screenToggled = false;
+                        try {
+                            // 这个入参是**真实 Context**，也是本进程最可靠的 Context 来源之一
+                            // （装配期 currentApplication() 常为 null）。attach 内部会顺手补写就绪标记。
+                            Object a0 = chain.getArg(0);
+                            if (a0 instanceof Context) {
+                                BleEnv.attach((Context) a0, null);
+                            }
+                            Object a1 = chain.getArg(1);
+                            if (a1 instanceof Intent) {
+                                String action = ((Intent) a1).getAction();
+                                if (Intent.ACTION_SCREEN_OFF.equals(action) || Intent.ACTION_SCREEN_ON.equals(action)) {
+                                    screenToggled = true;
+                                    // 提档判定要用最新配置：本进程收不到 prefs 推送，这里强制拉一次
+                                    // （一次 binder，只在亮灭屏时发生）。
+                                    BleLocalExec.refreshNow();
+                                    // 屏幕状态先落定：下面 enforce() 的"只在亮屏恢复原值"依赖它。
+                                    BleEnv.setScreenOn(Intent.ACTION_SCREEN_ON.equals(action));
+                                }
+                            }
+                            Object self = chain.getThisObject();
+                            if (self != null && sMgr == null) sMgr = readField(self, "a");
+                        } catch (Throwable t) {
+                            BleEnv.warn("BLE_SCREEN_ERR", t.getClass().getSimpleName());
                         }
-                        Object a1 = chain.getArg(1);
-                        if (a1 instanceof Intent) {
-                            String action = ((Intent) a1).getAction();
-                            if (Intent.ACTION_SCREEN_OFF.equals(action) || Intent.ACTION_SCREEN_ON.equals(action)) {
-                                screenToggled = true;
-                                // 提档判定要用最新配置：本进程收不到 prefs 推送，这里强制拉一次
-                                // （一次 binder，只在亮灭屏时发生）。
-                                BleLocalExec.refreshNow();
-                                // 屏幕状态先落定：下面 enforce() 的"只在亮屏恢复原值"依赖它。
-                                BleEnv.setScreenOn(Intent.ACTION_SCREEN_ON.equals(action));
+                        Object r = chain.proceed();
+                        // 3.5.1：对账必须放在 proceed() **之后**。
+                        // 系统处理屏幕广播时会把参数成对改写（亮屏 → 200/3000），
+                        // 写在之前等于刚写就被它覆盖（就是 3.5.0 必须靠 60 s 定时器兜底的原因）。
+                        if (screenToggled) {
+                            try {
+                                enforce();
+                            } catch (Throwable t) {
+                                BleEnv.warn("BLE_BOOST_ERR", t.getClass().getSimpleName());
                             }
                         }
-                        Object self = chain.getThisObject();
-                        if (self != null && sMgr == null) sMgr = readField(self, "a");
-                    } catch (Throwable t) {
-                        BleEnv.warn("BLE_SCREEN_ERR", t.getClass().getSimpleName());
+                        return r;
                     }
-                    Object r = chain.proceed();
-                    // 3.5.1：对账必须放在 proceed() **之后**。
-                    // 系统处理屏幕广播时会把参数成对改写（亮屏 → 200/3000），
-                    // 写在之前等于刚写就被它覆盖（就是 3.5.0 必须靠 60 s 定时器兜底的原因）。
-                    if (screenToggled) {
-                        try {
-                            enforce();
-                        } catch (Throwable t) {
-                            BleEnv.warn("BLE_BOOST_ERR", t.getClass().getSimpleName());
-                        }
-                    }
-                    return r;
-                }
-            });
-            BleEnv.log("BLE_HOOK_OK", "屏幕状态已挂：" + CLS_RCV + "#onReceive");
-        } catch (Throwable t) {
-            BleEnv.warn("BLE_HOOK_MISS", "屏幕广播失败：" + t.getClass().getSimpleName());
+                });
+                sRcvHit = cn;
+                BleEnv.log("BLE_HOOK_OK", "屏幕状态已挂：" + cn + "#onReceive|试过=" + tried
+                        + "|" + BleTargets.fingerprint());
+                return;
+            } catch (Throwable t) {
+                // 试下一个候选
+            }
         }
+        // 屏幕态拿不到 = 亮/息屏阈值不会切换（`BleEnv.screenOn()` 只在首次调用时取一次
+        // `isInteractive()`，之后靠本 hook 更新）。这是**功能性问题**，必须 WARN。
+        BleEnv.warn("BLE_HOOK_MISS", "屏幕广播全部候选失败（亮/息屏阈值将不切换）|试过="
+                + tried + "|" + BleTargets.fingerprint());
     }
 
     private static Object readField(Object o, String name) {
@@ -245,6 +334,59 @@ public final class BleScanPolicyHook {
             return f.get(o);
         } catch (Throwable t) {
             return null;
+        }
+    }
+
+    /**
+     * 从 `MiuiFastConnectService` 的生命周期方法取**本包真实 Context**（OS3 专用）。
+     *
+     * 【为什么需要】OS3 上屏幕广播接收器（独立类 `O4` 之类）在不同编译产物里名字全变，
+     * 一旦它 MISS，`BleEnv.ctx()` 就永远拿不到 Context ⇒ 就绪标记写不进 `Settings.Global`
+     * ⇒ BLE 页永远显示「蓝牙服务未就绪」（用户机 `25019PNF3C` 实测 `hookReady=false|raw=null`）。
+     * 而 `MiuiFastConnectService` 在**两份 OS3 包里都存在**（装配日志已证实），
+     * 且它本身是 `Service` ⇒ `this` 直接就是本包 Context，不用反射任何字段。
+     *
+     * OS4 没有这个类（扫描编排在 `MiuiScanManagerV2`），`loadClass` 失败即静默跳过。
+     */
+    private static void hookServiceCtx(XposedInterface xi, ClassLoader cl) {
+        StringBuilder hit = new StringBuilder();
+        for (String cn : BleTargets.managers()) {
+            try {
+                Class<?> cls = cl.loadClass(cn);
+                // 只认 Service 型宿主（Service extends ContextWrapper ⇒ Context）
+                if (!Context.class.isAssignableFrom(cls)) continue;
+                int n = 0;
+                for (String mn : new String[]{"onCreate", "onBind", "onStartCommand"}) {
+                    Method target = null;
+                    for (Method m : cls.getDeclaredMethods()) {
+                        if (mn.equals(m.getName())) {
+                            target = m;
+                            break;
+                        }
+                    }
+                    if (target == null) continue;
+                    target.setAccessible(true);
+                    xi.hook(target).intercept(new XposedInterface.Hooker() {
+                        @Override
+                        public Object intercept(XposedInterface.Chain chain) throws Throwable {
+                            try {
+                                Object self = chain.getThisObject();
+                                if (self instanceof Context) BleEnv.attach((Context) self, null);
+                            } catch (Throwable ignored) {
+                            }
+                            return chain.proceed();
+                        }
+                    });
+                    n++;
+                }
+                if (n > 0 && hit.length() > 0) hit.append(',');
+                if (n > 0) hit.append(BleTargets.shortName(cn)).append('x').append(n);
+            } catch (Throwable t) {
+                // OS4 没有 Service 型宿主 —— 正常情况，不记 MISS（屏幕广播那条已经能拿 Context）
+            }
+        }
+        if (hit.length() > 0) {
+            BleEnv.log("BLE_HOOK_OK", "服务 Context 来源已挂：" + hit + "|" + BleTargets.fingerprint());
         }
     }
 
@@ -293,6 +435,22 @@ public final class BleScanPolicyHook {
      */
     public static void enforce() {
         try {
+            boolean want = BleConfig.INSTANCE.wantBoost();
+            // 开关状态变化（含进程刚装配时的首次取值）→ 允许一次对账。
+            // 从「开」变「关」时必须对账一次，否则用户上次留下的 66/660 会一直在。
+            if (want != sLastWant) {
+                sLastWant = want;
+                sOffReconciled = false;
+            }
+            // 开关关着时的**稳态**：直接返回。不读 Settings.Global（两次 binder IPC）、
+            // 不写日志。2026-12-03 改：原来每次亮灭屏都查一遍并落一条 BLE_BOOST_SKIP，
+            // 实测 216 次/天，而这条路径在开关关闭时**永远不可能有动作**，纯浪费。
+            // 关闭那一刻的恢复由 `BleScanTune.applyBoost(ctx, false)`（设置页切开关）负责，
+            // 这里的首次对账只是兜底（切换失败 / 无 root 时的残留）。
+            if (!want) {
+                if (sOffReconciled) return;
+                sOffReconciled = true;
+            }
             ContentResolver cr = cr(BleEnv.ctx());
             if (cr == null) {
                 EventLog.INSTANCE.debug("BLE_BOOST", "无 Context，跳过对账（等下一次亮灭屏）");
@@ -301,7 +459,7 @@ public final class BleScanPolicyHook {
             int w = Settings.Global.getInt(cr, K_WINDOW, -1);
             int i = Settings.Global.getInt(cr, K_INTERVAL, -1);
 
-            if (BleConfig.INSTANCE.wantBoost()) {
+            if (want) {
                 if (w == BOOST_WINDOW && i == BOOST_INTERVAL) return;   // 已达标，什么都不做
                 saveOrigIfNeeded(w, i);
                 Settings.Global.putInt(cr, K_WINDOW, BOOST_WINDOW);
@@ -314,14 +472,14 @@ public final class BleScanPolicyHook {
                 return;
             }
 
-            // 开关关着：只有"当前正好是我们的 66/660"才恢复，绝不覆盖用户/别的模块自己设的值
+            // 开关关着：只有"当前正好是我们的 66/660"才恢复，绝不覆盖用户/别的模块自己设的值。
+            // 非 66/660 = 没有我们留下的残留，静默返回（这条路径每个进程生命周期只跑一次）。
             if (w != BOOST_WINDOW || i != BOOST_INTERVAL) {
-                EventLog.INSTANCE.debug("BLE_BOOST_SKIP", "当前非 66/660，无需恢复|now=" + w + "/" + i);
                 return;
             }
             if (!BleEnv.screenOn()) {
-                // 息屏默认就是 66/660，此刻"恢复原值"反而会降档（见方法注释）
-                EventLog.INSTANCE.debug("BLE_BOOST_SKIP", "息屏：66/660 是系统默认值，不恢复");
+                // 息屏默认就是 66/660，此刻"恢复原值"反而会降档（见方法注释）。
+                // 不置 sOffReconciled，留给下一次亮屏再试。
                 return;
             }
             if (!sOrigLoaded) {
@@ -329,7 +487,7 @@ public final class BleScanPolicyHook {
                 if (f != null && f.exists()) loadOrig(f);
             }
             if (!sOrigLoaded) {
-                EventLog.INSTANCE.debug("BLE_BOOST_SKIP", "没有原值快照，无法恢复（保留 66/660）");
+                EventLog.INSTANCE.warn("BLE_BOOST", "有 66/660 残留但无原值快照，无法恢复（保留 66/660）");
                 return;
             }
             Settings.Global.putInt(cr, K_WINDOW, sOrigWindow);
@@ -401,10 +559,16 @@ public final class BleScanPolicyHook {
         }
     }
 
-    /** 重启系统扫描让新参数立刻生效（默认口径）。 */
-    private static void restartScan() {
-        restartScan("BLE_RESCAN");
-    }
+    /**
+     * 重启系统扫描让新参数立刻生效。
+     *
+     * 【OS3 无此能力】OS3 把扫描编排搬进 `MiuiFastConnectService`，没有
+     * `restartThirdPartAppScan`（全 APK 找不到该方法名）。所以这里按名字**降级探测**：
+     * `restartThirdPartAppScan` → `startThirdPartAppScan` → 都没有就记一次 SKIP，
+     * 参数已经写进 `Settings.Global`，等系统下次重算（亮灭屏 / 扫描周期）自然生效。
+     * 只提示一次，避免刷日志。
+     */
+    private static volatile boolean sRestartDegraded;
 
     private static void restartScan(String tag) {
         Object mgr = sMgr;
@@ -413,10 +577,25 @@ public final class BleScanPolicyHook {
             return;
         }
         try {
-            Method m = mgr.getClass().getDeclaredMethod("restartThirdPartAppScan");
+            Method m = null;
+            for (String n : new String[]{"restartThirdPartAppScan", "startThirdPartAppScan"}) {
+                try {
+                    m = mgr.getClass().getDeclaredMethod(n);
+                    break;
+                } catch (NoSuchMethodException ignored) {
+                }
+            }
+            if (m == null) {
+                if (!sRestartDegraded) {
+                    sRestartDegraded = true;
+                    BleEnv.log("BLE_RESCAN_SKIP", "本机型无 restartThirdPartAppScan（OS3 起改为服务内编排）："
+                            + "扫描参数已写入，等系统下次重算生效|cls=" + mgr.getClass().getName());
+                }
+                return;
+            }
             m.setAccessible(true);
             m.invoke(mgr);
-            EventLog.INSTANCE.debug(tag, "已重启系统扫描");
+            EventLog.INSTANCE.debug(tag, "已重启系统扫描（" + m.getName() + "）");
         } catch (Throwable t) {
             BleEnv.warn("BLE_BOOST_ERR", "重启扫描失败（值已写回，下次亮灭屏生效）："
                     + t.getClass().getSimpleName());
@@ -440,7 +619,7 @@ public final class BleScanPolicyHook {
             BleEnv.log("BLE_RESCAN", "尚无管理实例，等系统下次重算（最多一次亮灭屏）");
             return;
         }
-        restartScan();
+        restartScan("BLE_RESCAN");
         BleEnv.log("BLE_RESCAN", "配置变更后主动重算扫描参数（让 BYD filter 立刻生效）");
     }
 }

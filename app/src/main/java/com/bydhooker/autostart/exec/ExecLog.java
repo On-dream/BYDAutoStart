@@ -6,9 +6,9 @@ import com.bydhooker.autostart.core.EventLog;
  * system_server 侧执行日志（2026-11-13 v3.0 起合并）。
  *
  * 【变更】原先自己落盘 `/data/system/bydhk-exec.log`（256 KB 触顶清空），
- * 与业务日志 `/data/system/bydhk-exec/bydhooker/events.log`（EventLog，512 KB）
+ * 与业务日志 `/data/system/bydhk-exec/bydhooker/events.log`（EventLog，256 KB）
  * 两份并存 —— 用户反馈日志份数太多。现在改为**委托 [EventLog]**：
- * 同一份 `events.log`、同一个 512 KB 上限与裁剪策略，system 侧只剩两份日志
+ * 同一份 `events.log`、同一个 256 KB 上限与裁剪策略，system 侧只剩两份日志
  * （events.log + 三击 Hook 的 bydhk-triple.log）。
  *
  * 【为什么安全】

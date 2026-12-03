@@ -13,6 +13,10 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 
+import java.text.SimpleDateFormat;
+import java.util.Date;
+import java.util.Locale;
+
 /**
  * SystemUI 进程内的超级岛状态机（乙-B 升级版，单实例）。
  *
@@ -53,6 +57,20 @@ public final class IslandController {
     private static final int NOTIF_ID_WARN = 4243;
     private static final String CHANNEL_ID_WARN = "bydhk_unlock_warn";
 
+    /**
+     * 落锁结果留存通知（4.9.0，docs/53）。
+     *
+     * 成功与失败**分开 id、分开渠道**：成功是"知道了就行"的信息（静音 LOW），
+     * 失败要能惊动人（复用「车辆安全提醒」HIGH，会响）。共用同一个 id 会让
+     * "上一次成功"把"这一次失败"顶掉，或者反过来 —— 两种都不能接受。
+     */
+    private static final int NOTIF_ID_LOCK_OK = 4246;
+    private static final int NOTIF_ID_LOCK_FAIL = 4247;
+    private static final String CHANNEL_ID_LOCK_OK = "bydhk_lock_done";
+
+    /** 落锁岛 S1 的兜底时长，与 `IslandPayload.LOCK_WATCHDOG_SEC` 保持一致（25 s）。 */
+    private static final long LOCK_WATCHDOG_MS = 25_000L;
+
     private static final Handler H = new Handler(Looper.getMainLooper());
 
     /**
@@ -68,6 +86,7 @@ public final class IslandController {
     private static volatile Context sCtx;
     private static volatile boolean sChannelReady;
     private static volatile boolean sWarnChannelReady;
+    private static volatile boolean sLockOkChannelReady;
 
     private static final Runnable CANCEL = () -> {
         try {
@@ -102,6 +121,8 @@ public final class IslandController {
             lastAccepted = true;
 
             String type = b.getString(IslandEvent.K_TYPE, "");
+            String lockMode = b.getString(IslandEvent.K_LOCK_MODE, IslandEvent.LM_LOCK);
+            String failKind = b.getString(IslandEvent.K_FAIL_KIND, IslandEvent.FK_BOTH);
             if (IslandEvent.TYPE_UNLOCKED_WARN.equals(type)) {
                 // 【非岛事件】不进岛管线：既不能走 `IslandPayload.build`（会拼出一条
                 // 没有 island 结构的畸形 JSON），也不能碰岛计时器 —— 否则
@@ -111,6 +132,11 @@ public final class IslandController {
                         ctx,
                         b.getString(IslandEvent.K_SOURCE, ""),
                         b.getInt(IslandEvent.K_WINDOW, 60));
+                return;
+            }
+            if (IslandEvent.TYPE_LOCK_REPORT.equals(type)) {
+                // 同上：落锁结果通知也不进岛管线（docs/53 §4）
+                postLockReport(ctx, ts, lockMode, failKind);
                 return;
             }
 
@@ -127,8 +153,9 @@ public final class IslandController {
             long elapsed = b.getLong(IslandEvent.K_ELAPSED, 0L);
             int window = b.getInt(IslandEvent.K_WINDOW, 60);
 
-            String json = IslandPayload.build(type, ts, deadline, elapsed, window);
-            Notification n = buildNotification(ctx, json, type);
+            String json = IslandPayload.build(type, ts, deadline, elapsed, window,
+                    lockMode, failKind);
+            Notification n = buildNotification(ctx, json, type, lockMode, failKind);
 
             NotificationManager nm =
                     (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
@@ -143,6 +170,10 @@ public final class IslandController {
                 H.postDelayed(CANCEL, SUCCESS_ANIM_MS + SUCCESS_HOLD_MS);
             } else if (IslandEvent.TYPE_SEND.equals(type)) {
                 H.postDelayed(CANCEL, S1_WATCHDOG_MS);
+            } else if (IslandEvent.TYPE_LOCK_SEND.equals(type)) {
+                H.postDelayed(CANCEL, LOCK_WATCHDOG_MS);
+            } else if (IslandEvent.TYPE_LOCK_OK.equals(type)) {
+                H.postDelayed(CANCEL, SUCCESS_ANIM_MS + SUCCESS_HOLD_MS);
             } else if (IslandEvent.TYPE_UNLOCK_SEND.equals(type)) {
                 // 3.4.11：解锁确认判据上限 8 s，watchdog 略放大作兜底
                 H.postDelayed(CANCEL, UNLOCK_WATCHDOG_MS);
@@ -161,11 +192,12 @@ public final class IslandController {
         }
     }
 
-    private static Notification buildNotification(Context ctx, String json, String type) {
+    private static Notification buildNotification(Context ctx, String json, String type,
+                                                  String lockMode, String failKind) {
         Notification.Builder builder = new Notification.Builder(ctx, IslandPayload.CHANNEL_ID)
                 .setSmallIcon(Icon.createWithBitmap(dot()))
-                .setContentTitle(titleOf(type))
-                .setContentText("比亚迪解锁自动上电")
+                .setContentTitle(titleOf(type, lockMode, failKind))
+                .setContentText(subjectOf(type))
                 .setOngoing(false);
         Notification n = builder.build();
         n.extras.putString("miui.focus.param", json);
@@ -180,7 +212,26 @@ public final class IslandController {
         return n;
     }
 
-    private static String titleOf(String type) {
+    /** 岛通知的正文（第二行小字）：按事件族区分，别让落锁的岛写着"解锁自动上电"。 */
+    private static String subjectOf(String type) {
+        if (IslandEvent.TYPE_LOCK_SEND.equals(type)
+                || IslandEvent.TYPE_LOCK_OK.equals(type)
+                || IslandEvent.TYPE_LOCK_FAIL.equals(type)) {
+            return "比亚迪离车落锁";
+        }
+        return "比亚迪解锁自动上电";
+    }
+
+    private static String titleOf(String type, String lockMode, String failKind) {
+        if (IslandEvent.TYPE_LOCK_SEND.equals(type)) {
+            return IslandEvent.LM_LOCK_POWER.equals(lockMode) ? "正在落锁下电" : "正在落锁";
+        }
+        if (IslandEvent.TYPE_LOCK_OK.equals(type)) {
+            return IslandEvent.LM_LOCK_POWER.equals(lockMode) ? "锁车下电成功" : "锁车成功";
+        }
+        if (IslandEvent.TYPE_LOCK_FAIL.equals(type)) {
+            return IslandPayload.lockFailTitle(failKind);
+        }
         if (IslandEvent.TYPE_VERIFY_OK.equals(type)) {
             return "车辆已上电";
         }
@@ -265,6 +316,99 @@ public final class IslandController {
             return "靠近车辆";
         }
         return "App 解锁";
+    }
+
+    /**
+     * 落锁结果通知（4.9.0，`docs/53` §6）。
+     *
+     * 【为什么不复用 4243】那是"解锁未锁车"的警告，语义与"已锁车"相反，共用 id 会互相覆盖，
+     * 而且成功/失败需要的打扰级别完全不同。这里：成功 → 4246（静音 LOW，可留存）；
+     * 失败 → 4247（复用「车辆安全提醒」HIGH，会响）。
+     *
+     * 【成功时顺手 cancel 4243】否则会出现"车辆未上锁"和"已锁车"两条通知同时挂着。
+     *
+     * @param lockMode `"lock"` / `"lockpower"`
+     * @param failKind 空串 = 成功；否则见 `IslandEvent.FK_*`
+     */
+    private static void postLockReport(Context ctx, long ts, String lockMode, String failKind) {
+        try {
+            NotificationManager nm =
+                    (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
+            if (nm == null) {
+                return;
+            }
+            final boolean lockPower = IslandEvent.LM_LOCK_POWER.equals(lockMode);
+            final boolean ok = failKind == null || failKind.isEmpty();
+            final String time = new SimpleDateFormat("HH:mm", Locale.CHINA).format(new Date(ts));
+
+            final String title;
+            final String body;
+            if (ok) {
+                title = lockPower ? "已锁车下电" : "已锁车";
+                body = time + (lockPower ? " 锁车下电成功" : " 锁车成功");
+            } else if (IslandEvent.FK_POWER.equals(failKind)) {
+                title = "下电失败";
+                body = time + " 已锁车，下电未确认，请检查车辆状态";
+            } else if (IslandEvent.FK_POWER_SKIPPED.equals(failKind)) {
+                title = "下电未执行";
+                body = time + " 已锁车，速度未知未下发下电";
+            } else if (IslandEvent.FK_BOTH.equals(failKind)) {
+                title = "锁车下电失败";
+                body = time + " 锁车下电失败，请检查车辆状态";
+            } else if (IslandEvent.FK_LOCK_POWER_OK.equals(failKind)) {
+                title = "锁车失败";
+                body = time + " 锁车失败，请检查车辆状态（下电已生效）";
+            } else {
+                title = "锁车失败";
+                body = time + " 锁车失败，请检查车辆状态";
+            }
+
+            final String channel = ok ? CHANNEL_ID_LOCK_OK : CHANNEL_ID_WARN;
+            if (ok) {
+                ensureLockOkChannel(nm);
+            } else {
+                ensureWarnChannel(nm);
+            }
+            Notification n = new Notification.Builder(ctx, channel)
+                    .setSmallIcon(Icon.createWithBitmap(dot()))
+                    .setContentTitle(title)
+                    .setContentText(body)
+                    .setStyle(new Notification.BigTextStyle().bigText(body))
+                    .setCategory(Notification.CATEGORY_STATUS)
+                    .setAutoCancel(true)
+                    .setOngoing(false)
+                    .setShowWhen(false)
+                    .setOnlyAlertOnce(false)
+                    .build();
+            nm.notify(ok ? NOTIF_ID_LOCK_OK : NOTIF_ID_LOCK_FAIL, n);
+            if (ok) {
+                // 已经锁上了，"车辆未上锁"这条旧警告就不该再挂着
+                nm.cancel(NOTIF_ID_WARN);
+            }
+            android.util.Log.i("BYDHK", "LOCK_REPORT_POSTED|mode=" + lockMode
+                    + "|fail=" + failKind + "|ok=" + ok);
+        } catch (Throwable t) {
+            // 展示链失败静默：通知只是附加功能，绝不影响落锁本身
+            android.util.Log.w("BYDHK", "LOCK_REPORT_FAIL|" + t.getClass().getSimpleName());
+        }
+    }
+
+    /**
+     * 成功类落锁通知的渠道：**静音**（IMPORTANCE_LOW，无声音、无横幅）。
+     *
+     * 人在车边走开的时候锁个车还要"叮"一声会很烦；要惊动人的场景（失败）走
+     * 「车辆安全提醒」那条 HIGH 渠道（`docs/53` D3）。
+     */
+    private static void ensureLockOkChannel(NotificationManager nm) {
+        if (sLockOkChannelReady) {
+            return;
+        }
+        NotificationChannel ch = new NotificationChannel(
+                CHANNEL_ID_LOCK_OK, "车辆落锁状态", NotificationManager.IMPORTANCE_LOW);
+        ch.setDescription("离车自动落锁 / 锁车下电的成功记录");
+        ch.setShowBadge(false);
+        nm.createNotificationChannel(ch);
+        sLockOkChannelReady = true;
     }
 
     private static void ensureWarnChannel(NotificationManager nm) {

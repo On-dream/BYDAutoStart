@@ -41,6 +41,17 @@ public final class IslandReporter {
 
     public static void report(final String type, final long ts, final long deadline,
                               final String source, final long elapsed) {
+        report(type, ts, deadline, source, elapsed, null, null);
+    }
+
+    /**
+     * 带落锁字段的版本（4.9.0，docs/53）：{@code lockMode} / {@code failKind} 只对 LOCK_* 有意义。
+     *
+     * 复用同一条队列 / 同一套全吞异常策略 —— 落锁流程宁可没岛，也绝不能被展示链拖慢。
+     */
+    public static void report(final String type, final long ts, final long deadline,
+                              final String source, final long elapsed,
+                              final String lockMode, final String failKind) {
         try {
             final long seq = SEQ.incrementAndGet();
             EXEC.execute(() -> {
@@ -52,10 +63,13 @@ public final class IslandReporter {
                         android.util.Log.w("BYDHK", "ISLAND_NO_CTX|type=" + type);
                         return;
                     }
-                    Bundle b = IslandEvent.bundle(type, ts, deadline, source, seq, elapsed);
+                    Bundle b = IslandEvent.bundle(type, ts, deadline, source, seq, elapsed,
+                            lockMode, failKind);
                     ctx.getContentResolver().call(
                             Uri.parse(IslandEvent.URI), IslandEvent.METHOD, null, b);
-                    android.util.Log.i("BYDHK", "ISLAND_SENT|type=" + type + "|seq=" + seq);
+                    android.util.Log.i("BYDHK", "ISLAND_SENT|type=" + type + "|seq=" + seq
+                            + (lockMode == null ? "" : "|lockMode=" + lockMode)
+                            + (failKind == null ? "" : "|failKind=" + failKind));
                 } catch (Throwable t) {
                     android.util.Log.w("BYDHK", "ISLAND_SEND_FAIL|type=" + type
                             + "|" + t.getClass().getSimpleName());

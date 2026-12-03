@@ -113,15 +113,21 @@ object XposedServiceGate {
         SettingsState.nfcSelectedAid = (all[BridgeContract.KEY_NFC_SELECTED_AID] as? String) ?: ""
         SettingsState.nfcSelectedCid = (all[BridgeContract.KEY_NFC_SELECTED_CID] as? String) ?: ""
         SettingsState.nfcSelectedName = (all[BridgeContract.KEY_NFC_SELECTED_NAME] as? String) ?: ""
-        // BLE 方案（`docs/46` §7）：默认关 / 自动上电关 / M1 / 息屏可用开 / 口袋与夜间关
+        // BLE 方案（`docs/46` §7）：默认关 / 自动上电关 / M1 / 口袋与夜间关
         SettingsState.bleEnabled = all[BridgeContract.KEY_BLE_ENABLED] as? Boolean ?: false
         SettingsState.bleAutoPower = all[BridgeContract.KEY_BLE_AUTO_POWER] as? Boolean ?: false
         SettingsState.blePowerMode = (all[BridgeContract.KEY_BLE_POWER_MODE] as? String) ?: "M1"
-        SettingsState.bleScreenOff = all[BridgeContract.KEY_BLE_SCREEN_OFF] as? Boolean ?: false
-        SettingsState.bleFrameMode =
-            (all[BridgeContract.KEY_BLE_FRAME_MODE] as? Number)?.toInt()
-                ?: BridgeContract.DEF_BLE_FRAME_MODE
         SettingsState.bleBoost = all[BridgeContract.KEY_BLE_BOOST] as? Boolean ?: false
+        SettingsState.bleAutoLock =
+            all[BridgeContract.KEY_BLE_AUTO_LOCK] as? Boolean ?: BridgeContract.DEF_BLE_AUTO_LOCK
+        SettingsState.bleAutoLockPowerOff =
+            all[BridgeContract.KEY_BLE_AUTO_LOCK_POWER_OFF] as? Boolean
+                ?: BridgeContract.DEF_BLE_AUTO_LOCK_POWER_OFF
+        SettingsState.bleLockCustom =
+            all[BridgeContract.KEY_BLE_LOCK_CUSTOM] as? Boolean ?: BridgeContract.DEF_BLE_LOCK_CUSTOM
+        SettingsState.bleLockThreshold =
+            (all[BridgeContract.KEY_BLE_LOCK_THRESHOLD] as? Number)?.toInt()
+                ?: BridgeContract.DEF_BLE_LOCK_THRESHOLD
         SettingsState.blePocket = all[BridgeContract.KEY_BLE_POCKET] as? Boolean ?: false
         SettingsState.bleNight = all[BridgeContract.KEY_BLE_NIGHT] as? Boolean ?: false
         SettingsState.bleScreenThreshold = (all[BridgeContract.KEY_BLE_SCREEN_THRESHOLD] as? Number)?.toInt()
@@ -298,13 +304,18 @@ object XposedServiceGate {
         append("bleEnabled=").append(SettingsState.bleEnabled).append('\n')
         append("bleAutoPower=").append(SettingsState.bleAutoPower).append('\n')
         append("blePowerMode=").append(SettingsState.blePowerMode).append('\n')
-        append("bleScreenOff=").append(SettingsState.bleScreenOff).append('\n')
-        append("bleFrameMode=").append(SettingsState.bleFrameMode).append('\n')
         append("bleBoost=").append(SettingsState.bleBoost).append('\n')
+        append("bleAutoLock=").append(SettingsState.bleAutoLock).append('\n')
+        append("bleAutoLockPowerOff=").append(SettingsState.bleAutoLockPowerOff).append('\n')
         append("blePocket=").append(SettingsState.blePocket).append('\n')
         append("bleNight=").append(SettingsState.bleNight).append('\n')
         append("bleScreenThreshold=").append(SettingsState.bleScreenThreshold).append('\n')
         append("blePocketThreshold=").append(SettingsState.blePocketThreshold).append('\n')
+        // 4.7.5：这两个键此前漏写 —— 文件通道（主通道）里没有它们，BT 进程冷启动后
+        // 在 prefs 到达之前会一直用默认值（lockCustom=false / threshold=0），
+        // 表现为「自定义落锁阈值时灵时不灵」。新增 BLE 配置键时必须同时加到本函数。
+        append("bleLockCustom=").append(SettingsState.bleLockCustom).append('\n')
+        append("bleLockThreshold=").append(SettingsState.bleLockThreshold).append('\n')
         append("bleMac=").append(SettingsState.bleMac).append('\n')
         append("bleName=").append(SettingsState.bleName).append('\n')
     }
@@ -335,24 +346,7 @@ object XposedServiceGate {
         republishBleConfig()
     }
 
-    fun writeBleScreenOff(v: Boolean) {
-        editor()?.putBoolean(BridgeContract.KEY_BLE_SCREEN_OFF, v)?.commit()
-        SettingsState.bleScreenOff = v
-        republishBleConfig()
-    }
-
-    /**
-     * 解锁判定粒度（1 = 单帧 / 2 = 双帧）。
-     *
-     * 3.5.0 起这是**独立选项**，不再随屏幕状态切换 —— 也不再和「优化」「息屏解锁」
-     * 联动：三件事分别是「多快解锁」「扫多勤」「息屏算不算」，互不隶属。
-     */
-    fun writeBleFrameMode(v: Int) {
-        val mode = if (v == 2) 2 else 1
-        editor()?.putInt(BridgeContract.KEY_BLE_FRAME_MODE, mode)?.commit()
-        SettingsState.bleFrameMode = mode
-        republishBleConfig()
-    }
+    // 4.8.0：删除 `writeBleFrameMode()` —— 判定恒为单帧，UI 上的单帧/双帧选项已去掉。
 
     /**
      * 「优化解锁体验」= 让扫描参数锁定 66/660（10% 占空比）。
@@ -383,6 +377,44 @@ object XposedServiceGate {
         republishBleConfig()
     }
 
+    /** 「离车落锁」（4.3.0，docs/50）。只写配置，触发判定全在蓝牙进程里。 */
+    fun writeBleAutoLock(v: Boolean) {
+        editor()?.putBoolean(BridgeContract.KEY_BLE_AUTO_LOCK, v)?.commit()
+        SettingsState.bleAutoLock = v
+        // 关掉落锁时，"落锁时下电"失去主语，UI 置灰但值保留 —— 下次打开落锁即恢复
+        republishBleConfig()
+    }
+
+    /** 「落锁下电」（4.3.0；实际下发 CLOSEAIR，实车确认会下电）。依赖落锁开关，UI 上由落锁状态置灰。 */
+    fun writeBleLockCustom(v: Boolean) {
+        // 首次打开：把当前"解锁阈值 - 10"落成绝对值，滑块不会从一个莫名其妙的位置开始
+        if (v && SettingsState.bleLockThreshold >= 0) {
+            SettingsState.bleLockThreshold = SettingsState.bleScreenThreshold - 10
+            editor()?.putInt(BridgeContract.KEY_BLE_LOCK_THRESHOLD,
+                SettingsState.bleLockThreshold)?.commit()
+        }
+        editor()?.putBoolean(BridgeContract.KEY_BLE_LOCK_CUSTOM, v)?.commit()
+        SettingsState.bleLockCustom = v
+        republishBleConfig()
+    }
+
+    /**
+     * 落锁阈值（dBm，负数）。**不得大于解锁阈值**，这里夹到 `解锁阈值 - 1`：
+     * 相等时滞回带宽度为 0，解完锁绕到后备箱（RSSI 刚跌破 enter）就会被判成"离开"。
+     */
+    fun writeBleLockThreshold(v: Int) {
+        val clamped = v.coerceIn(-100, SettingsState.bleScreenThreshold - 1)
+        editor()?.putInt(BridgeContract.KEY_BLE_LOCK_THRESHOLD, clamped)?.commit()
+        SettingsState.bleLockThreshold = clamped
+        republishBleConfig()
+    }
+
+    fun writeBleAutoLockPowerOff(v: Boolean) {
+        editor()?.putBoolean(BridgeContract.KEY_BLE_AUTO_LOCK_POWER_OFF, v)?.commit()
+        SettingsState.bleAutoLockPowerOff = v
+        republishBleConfig()
+    }
+
     fun writeBleNight(v: Boolean) {
         editor()?.putBoolean(BridgeContract.KEY_BLE_NIGHT, v)?.commit()
         SettingsState.bleNight = v
@@ -390,14 +422,21 @@ object XposedServiceGate {
     }
 
     fun writeBleScreenThreshold(v: Int) {
-        val clamped = v.coerceIn(-90, -40)
+        val clamped = v.coerceIn(-90, -60)
         editor()?.putInt(BridgeContract.KEY_BLE_SCREEN_THRESHOLD, clamped)?.commit()
         SettingsState.bleScreenThreshold = clamped
+        // 解锁阈值被调高（变严格）时，落锁阈值可能"大于解锁阈值"了 —— 一起夹住并落盘，
+        // 否则滑块显示与实际生效值会分叉（蓝牙侧还有一层 min(enter-1) 兜底）
+        if (SettingsState.bleLockThreshold > clamped - 1) {
+            SettingsState.bleLockThreshold = clamped - 1
+            editor()?.putInt(BridgeContract.KEY_BLE_LOCK_THRESHOLD,
+                SettingsState.bleLockThreshold)?.commit()
+        }
         republishBleConfig()
     }
 
     fun writeBlePocketThreshold(v: Int) {
-        val clamped = v.coerceIn(-90, -40)
+        val clamped = v.coerceIn(-90, -60)
         editor()?.putInt(BridgeContract.KEY_BLE_POCKET_THRESHOLD, clamped)?.commit()
         SettingsState.blePocketThreshold = clamped
         republishBleConfig()

@@ -897,7 +897,7 @@ public class XposedModuleEntry extends XposedModule {
                         try {
                             hook(ar).intercept(com.bydhooker.autostart.hook.WatchKeyLoginHook.INSTANCE);
                             HOOKED.add(asig);
-                            EventLog.INSTANCE.info("HOOK", "onActivityResult 挂载成功：" + asig);
+                            EventLog.INSTANCE.hookMounted("onActivityResult 挂载成功：" + asig);
                         } catch (Throwable te) {
                             EventLog.INSTANCE.warn("HOOK", "onActivityResult 挂载失败：" + asig
                                     + " " + te.getClass().getName());
@@ -920,7 +920,7 @@ public class XposedModuleEntry extends XposedModule {
                         try {
                             hook(m).intercept(com.bydhooker.autostart.hook.WatchKeyLoginHook.INSTANCE);
                             HOOKED.add(gsig);
-                            EventLog.INSTANCE.info("HOOK", "扫码探测挂载成功：" + gsig);
+                            EventLog.INSTANCE.hookMounted("扫码探测挂载成功：" + gsig);
                         } catch (Throwable te) {
                             EventLog.INSTANCE.warn("HOOK", "扫码探测挂载失败：" + gsig
                                     + " " + te.getClass().getName());
@@ -954,7 +954,7 @@ public class XposedModuleEntry extends XposedModule {
                             hook(m).intercept(com.bydhooker.autostart.hook.ScanActivityHook.INSTANCE);
                             HOOKED.add(sig);
                             hooked++;
-                            EventLog.INSTANCE.info("HOOK", "扫码页探针挂载：" + sig);
+                            EventLog.INSTANCE.hookMounted("扫码页探针挂载：" + sig);
                         } catch (Throwable te) {
                             EventLog.INSTANCE.warn("HOOK", "扫码页探针挂载失败：" + sig
                                     + " " + te.getClass().getName());
@@ -996,7 +996,7 @@ public class XposedModuleEntry extends XposedModule {
                         hook(m).intercept(com.bydhooker.autostart.hook.ScanActivityHook.INSTANCE);
                         HOOKED.add(sig);
                         hooked++;
-                        EventLog.INSTANCE.info("HOOK", "execStartActivity 探针挂载：" + sig);
+                        EventLog.INSTANCE.hookMounted("execStartActivity 探针挂载：" + sig);
                     } catch (Throwable te) {
                         EventLog.INSTANCE.warn("HOOK", "execStartActivity 挂载失败：" + sig
                                 + " " + te.getClass().getName());
@@ -1026,7 +1026,7 @@ public class XposedModuleEntry extends XposedModule {
                             hook(m).intercept(com.bydhooker.autostart.hook.ScanActivityHook.INSTANCE);
                             HOOKED.add(sig);
                             hooked++;
-                            EventLog.INSTANCE.info("HOOK", "TabManager 探针挂载：" + sig);
+                            EventLog.INSTANCE.hookMounted("TabManager 探针挂载：" + sig);
                         } catch (Throwable te) {
                             EventLog.INSTANCE.warn("HOOK", "TabManager 探针挂载失败：" + sig
                                     + " " + te.getClass().getName());
@@ -1043,7 +1043,7 @@ public class XposedModuleEntry extends XposedModule {
                             hook(m).intercept(com.bydhooker.autostart.hook.ScanActivityHook.INSTANCE);
                             HOOKED.add(sig);
                             hooked++;
-                            EventLog.INSTANCE.info("HOOK", "Activity 生命周期探针挂载：" + sig);
+                            EventLog.INSTANCE.hookMounted("Activity 生命周期探针挂载：" + sig);
                         } catch (Throwable te) {
                             EventLog.INSTANCE.warn("HOOK", "Activity 生命周期挂载失败：" + sig
                                     + " " + te.getClass().getName());
@@ -1068,7 +1068,7 @@ public class XposedModuleEntry extends XposedModule {
                         hook(m).intercept(com.bydhooker.autostart.hook.ScanActivityHook.INSTANCE);
                         HOOKED.add(sig);
                         hooked++;
-                        EventLog.INSTANCE.info("HOOK", "startScan 探针挂载：" + sig);
+                        EventLog.INSTANCE.hookMounted("startScan 探针挂载：" + sig);
                     } catch (Throwable te) {
                         EventLog.INSTANCE.warn("HOOK", "startScan 挂载失败：" + sig
                                 + " " + te.getClass().getName());
@@ -1095,7 +1095,7 @@ public class XposedModuleEntry extends XposedModule {
                             hook(m).intercept(com.bydhooker.autostart.hook.ScanActivityHook.INSTANCE);
                             HOOKED.add(sig);
                             hooked2++;
-                            EventLog.INSTANCE.info("HOOK", "onActivityResult 探针挂载：" + sig);
+                            EventLog.INSTANCE.hookMounted("onActivityResult 探针挂载：" + sig);
                         } catch (Throwable te) {
                             EventLog.INSTANCE.warn("HOOK", "onActivityResult 挂载失败：" + sig
                                     + " " + te.getClass().getName());
@@ -1129,7 +1129,7 @@ public class XposedModuleEntry extends XposedModule {
                             hook(m).intercept(com.bydhooker.autostart.hook.ScanActivityHook.INSTANCE);
                             HOOKED.add(sig);
                             hooked++;
-                            EventLog.INSTANCE.info("HOOK", "startActivity 探针挂载：" + sig);
+                            EventLog.INSTANCE.hookMounted("startActivity 探针挂载：" + sig);
                         } catch (Throwable te) {
                             EventLog.INSTANCE.warn("HOOK", "startActivity 探针挂载失败：" + sig
                                     + " " + te.getClass().getName());
@@ -1165,7 +1165,7 @@ public class XposedModuleEntry extends XposedModule {
                             + c.getClass().getName() + " 可载入（需改用该层注册）");
                     return;
                 } catch (Throwable layerMiss) {
-                    EventLog.INSTANCE.info("HOOK", "cl[" + i + "]="
+                    EventLog.INSTANCE.hookMounted("cl[" + i + "]="
                             + c.getClass().getName() + " 无目标类");
                 }
             }

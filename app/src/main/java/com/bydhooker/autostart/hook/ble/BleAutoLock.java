@@ -1,0 +1,264 @@
+package com.bydhooker.autostart.hook.ble;
+
+import com.bydhooker.autostart.bridge.BridgeContract;
+import com.bydhooker.autostart.bridge.ConfigStore;
+import com.bydhooker.autostart.core.BleHitDetector;
+import com.bydhooker.autostart.core.EventLog;
+
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+
+/**
+ * 离车落锁的触发判定（`docs/50`）。
+ *
+ * 【两条判据，与应用层的分工】
+ *  ① **状态机复位**：跌破 exit（4.7.2 起单帧即算，`BLE_DISARM`）或断帧 > 30 s（`BLE_GAP_RESET`）
+ *     ⇒ `BleScanHook` 立刻调 [onLeftConfirmed]，**不等计时器**。这是"人正在走远"的直接证据。
+ *  ② **断帧 18 s**：一帧都收不到时没有任何回调可用，只能靠一个**一次性延迟任务**。
+ *     每收到一帧就把它往后推；推不动 ⇒ 到点落锁。
+ *
+ * 【为什么必须 ②】"人走了"的典型形态就是"收不到帧"，而收不到帧 = 没有事件 = 没人调用我们。
+ * 只用 ① 的话，"解锁后立刻走开、走远到收不到帧"这一整类场景永远不会落锁。
+ * 这个任务**不是常驻轮询**：它只在"已解锁且还在收帧"的窗口里存在，一帧一推；
+ * 会话结束（落锁/复位/关开关）就被取消，线程回到空转等待。
+ *
+ * 【为什么门槛是 18 s（4.7.4）】取值一路改过：16 s（4.3.0）→ 20 s（4.3.1）→ 15 s（4.7.3）→ **18 s**。
+ * 20 s 的依据是早通勤实测最大间隔 12 s；但 12-01 晚通勤（430 个间隔）出现了 **18 s**，
+ * 15 s 只剩 0~2 s 余量、已贴边，故回调到 18 s（= 实测上限，比 20 s 快 2 s）。
+ * 注意 `BLE_FRAME` 日志有 5 s 限流，日志间隔对应的真实间隔在 [gap-5s, gap]。
+ * 若实测出现误锁，回退到 18~20 s，别再往下调。
+ * 与状态机的 30 s `GAP_RESET_MS` 故意不同：状态机误复位会误解锁（必须保守），
+ * 落锁误触发只是多锁一次（可再解），可以激进。
+ *
+ * 【只锁我们解过的车】所有入口都要求"本次会话由 BLE 命中开启"：
+ *   · [onUnlocked] 只在 `BleScanHook` 的 `hit` 分支调用；
+ *   · [onLeftConfirmed] 只在状态机 `reset` 时调用，而 reset 只能从 TRIGGERED 出去。
+ * 用户自己开的车、自己按钥匙锁的车，我们一次都不会碰。
+ *
+ * 【不重试】[sAttempted] 保证一个会话最多落锁一次：下发失败也不重来，
+ * 否则网络不好时会变成每 18 s 发一条的循环。
+ */
+public final class BleAutoLock {
+
+    /** 一次性延迟任务（唯一线程，daemon，无任务时空转）。 */
+    private static final ScheduledExecutorService TIMER =
+            Executors.newSingleThreadScheduledExecutor(r -> {
+                Thread t = new Thread(r, "BYDHK-BLE-LOCK");
+                t.setDaemon(true);
+                return t;
+            });
+
+    private static volatile ScheduledFuture<?> sPending;
+
+    /** 本会话是否已经发起过落锁（成功失败都算，防止失败后每 18 s 重试一次）。 */
+    private static final AtomicBoolean sAttempted = new AtomicBoolean(false);
+
+    /**
+     * 最近一次**真正投递成功**的解锁时刻（0 = 本进程还没解锁过）。4.9.4 新增。
+     *
+     * 【用途：解锁后抑制落锁（docs/54）】2026-12-02 07:19 实车事故：解锁后 **3 s**，
+     * 一帧 -91 就触发单帧 exit → 落锁 → CLOSEAIR → 整车下电。紧接着 07:20:03~08 连续
+     * 5 条 `BLE_SUPPRESS`（rssi -76/-74/-71/-62/-64）证明人一直站在车边。
+     *
+     * 判定"人已离开"靠信号，而人刚从车边走过来的那段时间信号必然还在剧烈变化 ——
+     * 这段时间里任何"离开"证据都不可信。所以：**解锁后一个完整窗口期内，不落锁。**
+     *
+     * 窗口长度直接取"开门上电的窗口期"（`ConfigStore.windowSeconds`，默认 60 s），
+     * **与是否打开「BLE解锁自动上电」无关** —— 这是时间上的"人正在路上"，不是上电功能的一部分。
+     */
+    private static volatile long sUnlockedAtMs = 0L;
+
+    private BleAutoLock() {
+    }
+
+    /**
+     * **解锁成功那一刻**调用：开一个新会话，清掉"已尝试"标记并起 18 s 计时。
+     *
+     * 必须在这里起计时而不是"等下一帧"：解锁后立刻走开、走远到收不到帧，
+     * 就再也不会有帧来触发计时了。
+     *
+     * ⚠️ 4.9.4 起调用方（`BleScanHook`）**只在解锁请求真正投递成功时**调这里 ——
+     * 否则会出现"解锁被 `IN_FLIGHT` 丢掉、落锁会话却重置了"的错位（见 docs/54 §2）。
+     */
+    public static void onUnlocked() {
+        if (!enabled()) {
+            cancel();
+            return;
+        }
+        sAttempted.set(false);
+        sUnlockedAtMs = System.currentTimeMillis();
+        schedule();
+    }
+
+    /** 每收到一帧（状态仍为 TRIGGERED）时调用：把 18 s 空闲计时往后推。 */
+    public static void onFrameSeen() {
+        if (!enabled() || sAttempted.get()) {
+            cancel();
+            return;
+        }
+        schedule();
+    }
+
+    /**
+     * 状态机判定"人已离开"（单帧 < exit（4.7.2 起）/ 断帧 > 30 s）时调用：立刻落锁。
+     *
+     * @param why 复位原因，仅日志用
+     */
+    public static void onLeftConfirmed(String why) {
+        if (!enabled()) return;
+        cancel();
+        fire(why);
+    }
+
+    /** 复位计时（关开关 / 换车 / 关总开关时调）。 */
+    public static void reset() {
+        cancel();
+        sAttempted.set(false);
+        sUnlockedAtMs = 0L;
+    }
+
+    /**
+     * 落锁被判据挡下（4.6.0：车辆行驶中）时调用：**释放"本会话已尝试"标记**。
+     *
+     * 【为什么必须放】痕迹意义上是"这次不锁"，不是"这趟车不锁"。如果不释放，
+     * 一次在行驶中被挡的落锁会让这整个会话再也不会尝试 —— 人真正下车时就不锁了。
+     * 这里不重新计时（当时没有帧），等下一帧 `onFrameSeen` 自然会重新起 18 s。
+     */
+    public static void onLockBlocked() {
+        sAttempted.set(false);
+    }
+
+    private static boolean enabled() {
+        return ConfigStore.INSTANCE.getBleEnabled() && ConfigStore.INSTANCE.getBleAutoLock();
+    }
+
+    private static void schedule() {
+        scheduleAt(BridgeContract.BLE_LOCK_GAP_MS, BleAutoLock::onIdleTimeout);
+    }
+
+    /** 排一次任务（断帧门槛 / 抑制期结束重判共用）。 */
+    private static void scheduleAt(long delayMs, Runnable task) {
+        cancel();
+        try {
+            sPending = TIMER.schedule(task, delayMs, TimeUnit.MILLISECONDS);
+        } catch (Throwable t) {
+            // 4.7.4：原先这里是 `catch (Throwable ignored)` —— 线程池被关、拒绝执行
+            // 这类故障会被**完全吞掉**，表现为"断帧计时器再也不触发"却查无实据。
+            // 保持"不影响蓝牙回调"的立场（不重抛），但必须留下痕迹。
+            EventLog.INSTANCE.warn("BLE_LOCK_SCHED_FAIL",
+                    "断帧计时排不上：" + t.getClass().getSimpleName()
+                            + (t.getMessage() == null ? "" : "|" + t.getMessage()));
+        }
+    }
+
+    private static void cancel() {
+        ScheduledFuture<?> f = sPending;
+        if (f != null) {
+            f.cancel(false);
+            sPending = null;
+        }
+    }
+
+    /**
+     * 门槛到点：先复核"真的这么久没帧"（防止期间来过帧但 cancel 没赶上）。
+     *
+     * 4.7.4：**进来第一件事就打点**（`BLE_LOCK_TICK`）。这是一次性任务，
+     * 正常情况下 15/18 s 才有一行，不会刷屏；而"计时器到底有没有跑到"、
+     * "跑到了 gap 是多少"这两件事此前完全不可观测 —— 12-01 晚通勤就是因为
+     * 分不清"没排上"还是"排上了没跑"，才只能靠猜。
+     */
+    private static void onIdleTimeout() {
+        final boolean on = enabled();
+        final boolean attempted = sAttempted.get();
+        final long last = BleHitDetector.INSTANCE.lastFrameTsMs();
+        final long gap = last == 0L ? -1L : System.currentTimeMillis() - last;
+        EventLog.INSTANCE.debug("BLE_LOCK_TICK",
+                "计时到点|enabled=" + on + "|attempted=" + attempted
+                        + "|gap=" + gap + "ms|门槛=" + BridgeContract.BLE_LOCK_GAP_MS + "ms");
+
+        if (!on || attempted) return;
+        if (last == 0L) return;
+        if (gap < BridgeContract.BLE_LOCK_GAP_MS) return;
+        fire("断帧 " + (gap / 1000) + " s ≥ " + (BridgeContract.BLE_LOCK_GAP_MS / 1000) + " s");
+    }
+
+    private static void fire(String why) {
+        if (!enabled()) return;
+
+        // 本进程还没成功投递过解锁 ⇒ 不是我们的会话，绝不落锁（docs/50「只锁本模块解锁过的车」）
+        if (sUnlockedAtMs == 0L) return;
+
+        // 4.9.4 A：解锁后窗口期内不落锁（docs/54）
+        final long remain = suppressRemainMs();
+        if (remain > 0L) {
+            final long win = suppressMs();
+            EventLog.INSTANCE.info("BLE_LOCK_INHIBIT",
+                    "解锁后 " + ((win - remain) / 1000) + " s，仍在窗口期（" + (win / 1000)
+                            + " s）内 ⇒ 本次不落锁，窗口结束后重判|" + why);
+            scheduleAt(remain, BleAutoLock::onSuppressRecheck);
+            return;
+        }
+
+        if (!sAttempted.compareAndSet(false, true)) return;
+        EventLog.INSTANCE.info("BLE_AUTOLOCK", "判定已离车（" + why + "）→ 发起落锁");
+        try {
+            BleLocalExec.onLeaveCar(why);
+        } catch (Throwable t) {
+            EventLog.INSTANCE.warn("BLE_AUTOLOCK",
+                    "落锁投递失败：" + t.getClass().getSimpleName());
+        }
+    }
+
+    /**
+     * 抑制期结束后的重判（4.9.4 A）。
+     *
+     * 【为什么不能只排一次 `onIdleTimeout`】抑制期内被挡下的那次落锁，往往同时伴随
+     * 状态机已经复位成 IDLE —— 而 `onFrameSeen` 只在 TRIGGERED 时才被调用，于是
+     * **常规 18 s 计时不会再被武装**。若窗口结束时人还站在车边（还有帧，gap 很小），
+     * 一句话就 return 掉，之后再也没有任何东西能触发落锁 ⇒ **漏锁**。
+     *
+     * 所以这里自己续命：人还在（gap < 门槛）就再排一次，直到帧真的断掉。
+     * 间隔用 18 s（与断帧门槛一致），人在车里坐一小时也只是每 18 s 一次空转，可忽略。
+     */
+    private static void onSuppressRecheck() {
+        if (!enabled() || sAttempted.get() || sUnlockedAtMs == 0L) return;
+
+        // 期间又解锁过一次（窗口顺延）⇒ 继续等新窗口结束
+        final long remain = suppressRemainMs();
+        if (remain > 0L) {
+            scheduleAt(remain, BleAutoLock::onSuppressRecheck);
+            return;
+        }
+
+        final long last = BleHitDetector.INSTANCE.lastFrameTsMs();
+        final long gap = last == 0L ? -1L : System.currentTimeMillis() - last;
+        if (last == 0L || gap < BridgeContract.BLE_LOCK_GAP_MS) {
+            scheduleAt(BridgeContract.BLE_LOCK_GAP_MS, BleAutoLock::onSuppressRecheck);
+            return;
+        }
+        fire("抑制期结束重判：断帧 " + (gap / 1000) + " s ≥ "
+                + (BridgeContract.BLE_LOCK_GAP_MS / 1000) + " s");
+    }
+
+    /** 抑制窗口长度 = 开门上电的窗口期（默认 60 s）。取不到就当 60 s。 */
+    private static long suppressMs() {
+        int sec = 0;
+        try {
+            sec = ConfigStore.INSTANCE.getWindowSeconds();
+        } catch (Throwable ignored) {
+        }
+        if (sec <= 0) sec = 60;
+        return sec * 1000L;
+    }
+
+    /** 还要抑制多久（0 = 不在抑制期）。{@code sUnlockedAtMs == 0} 表示本进程还没解锁过。 */
+    private static long suppressRemainMs() {
+        final long at = sUnlockedAtMs;
+        if (at == 0L) return 0L;
+        final long remain = at + suppressMs() - System.currentTimeMillis();
+        return remain > 0L ? remain : 0L;
+    }
+}

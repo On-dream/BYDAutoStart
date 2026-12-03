@@ -2,7 +2,6 @@ package com.bydhooker.autostart.ui
 
 import android.widget.Toast
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -32,8 +31,6 @@ import top.yukonga.miuix.kmp.basic.Button
 import top.yukonga.miuix.kmp.basic.ButtonDefaults
 import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.basic.SliderDefaults
-import top.yukonga.miuix.kmp.basic.TabRow
-import top.yukonga.miuix.kmp.basic.TabRowDefaults
 import top.yukonga.miuix.kmp.glass.GlassDialogButton
 import top.yukonga.miuix.kmp.preference.ArrowPreference
 import top.yukonga.miuix.kmp.preference.RadioButtonLocation
@@ -47,14 +44,20 @@ import top.yukonga.miuix.kmp.theme.MiuixTheme
 /**
  * BLE 解锁页（`docs/46` §8；UI 按用户 2026-11-25 提供的设计图逐行实现）。
  *
- * 【页面结构（3.5.0 用户改版）】
- *  ① 总开关 → ② 使用须知 → ③ 选车 + 帧粒度 + 优化 + 解锁阈值
- *  → ④ 自动上电（含 M1/M2 子项）→ ⑤ 息屏解锁 / 夜间可用 / 口袋模式（合并卡）
- *  → ⑥ 信号强度（两个测量按钮）→ ⑦ 扫描参数（只读诊断，3.5.1 起占空比并入这一行）
+ * 【页面结构（4.8.0 用户改版）】
+ *  ① 总开关 → ② 使用须知 → ③ 选车 + 优化 + 解锁阈值
+ *  → ④ 夜间可用 / 口袋模式（合并卡；4.5.0 起息屏恒判）
+ *  → ⑤ 自动上电（含 M1/M2 子项）→ ⑥ 离车落锁
+ *  → ⑦ 信号强度（两个测量按钮）→ ⑧ 扫描参数（只读诊断，3.5.1 起占空比并入这一行）
  *
- * 【为什么"选车 + 帧粒度 + 优化 + 阈值"在同一张卡】
+ * 【2026-12-01 两处改版】
+ *  · 删掉「帧粒度（单帧 / 双帧）」控件，判定恒为单帧 —— 双帧要连中两帧，而实测帧间隔
+ *    中位 6 s、最大 16 s，等第二帧常常要多花 5~10 s，收益远不抵延迟。
+ *  · 「自动上电」卡挪到「离车落锁」上方：两者一个管来、一个管走，先来后走更顺。
+ *
+ * 【为什么"选车 + 优化 + 阈值"在同一张卡】
  * 设计图里它们共用一组边线，且都属于"怎么判这一帧"：
- * 选车决定"看谁"，帧粒度决定"要几帧"，优化决定"扫多勤"，阈值决定"多近"。
+ * 选车决定"看谁"，优化决定"扫多勤"，阈值决定"多近"。
  * 2026-11-27 用户要求把它们收进一张卡，并把阈值标题简化为「解锁阈值」。
  *
  * 【扫描与权限】
@@ -78,8 +81,9 @@ fun BleTab(topInset: Dp = 0.dp) {
         item { BleMasterCard() }
         item { BleGuideCard() }
         item { BlePickCard() }
-        item { BleAutoPowerCard() }
         item { BleScreenCard() }
+        item { BleAutoPowerCard() }
+        item { BleLockCard() }
         item { BleSignalCard() }
         item { BleDutyCard() }
         item { Spacer(Modifier.height(72.dp)) }
@@ -146,7 +150,7 @@ private fun BleGuideCard() {
     }
 }
 
-// ---------------- ③ 选车 + 帧粒度 + 优化 + 解锁阈值 ----------------
+// ---------------- ③ 选车 + 优化 + 解锁阈值 ----------------
 
 @Composable
 private fun BlePickCard() {
@@ -176,68 +180,6 @@ private fun BlePickCard() {
         )
         CardDivider()
 
-        // ---- 帧粒度：单帧 / 双帧（miuix 官方 `TabRow`，3.5.1 取代自拼的两枚 Button）----
-        //
-        // 【为什么用 TabRow】3.5.0 曾因"选中段贴边圆角被裁、换段时整行横向偏移"改用两枚
-        // Button 自拼；实测那两条都不是 TabRow 的固有缺陷，而是**宽度没锁死**：
-        // TabRow 按「可用宽度 ÷ 段数」反推每段宽度（`calculateTabWidth`），再按选中项
-        // `scrollToItem(index, centerOffset)` 居中。只要两段总宽**恰好等于**可用宽度，
-        // 就没有滚动范围、`scrollToItem` 被钳到 0，既不偏移也不裁角。
-        // 所以这里用 `BoxWithConstraints` 把 min/max 都锁成 `(宽 - 间距) ÷ 2`，
-        // 视觉与官方示例 App 一致：未选 = 1dp 描边 + 次要文字，选中 = 浅色实底 + 加粗。
-        Column(Modifier.fillMaxWidth()) {
-            BoxWithConstraints(
-                Modifier
-                    .fillMaxWidth()
-                    // 与 miuix preference 行同款留白（`BasicComponentDefaults.InsideMargin`
-                    // 就是 16dp 一圈）：上 16dp 拉开与分割线的距离（2026-11-27 用户：
-                    // 之前是 0，控件紧贴分割线）。下边不在这里留 —— 交给下面那句小字，
-                    // 免得控件与小字之间也出现 16dp 的空隙。
-                    .padding(start = 16.dp, end = 16.dp, top = 16.dp),
-            ) {
-                // 间距 8dp 由 `itemSpacing` 提供，所以每段 = (总宽 - 8) / 2
-                val seg = (maxWidth - 8.dp) / 2
-                TabRow(
-                    tabs = listOf("单帧解锁", "双帧解锁"),
-                    selectedTabIndex = if (SettingsState.bleFrameMode == 2) 1 else 0,
-                    onTabSelected = { idx ->
-                        // TabRow 没有 enabled 参数：BLE 总开关关着时忽略点击（与其它行一致）
-                        if (SettingsState.bleEnabled) {
-                            XposedServiceGate.writeBleFrameMode(if (idx == 1) 2 else 1)
-                        }
-                    },
-                    modifier = Modifier.fillMaxWidth(),
-                    colors = TabRowDefaults.tabRowColors(
-                        // 卡底色和 `surfaceContainer`/`surfaceContainerHigh` 在深色主题里
-                        // 实测是同一个值（#242424，真机取色确认），用 token 做选中底就等于
-                        // 看不见 —— 只剩加粗文字、像禁用。改用 onSurface 10% 叠加：
-                        // 深色 → 变亮、浅色 → 变暗，两个主题都成立且不引入主色。
-                        backgroundColor = androidx.compose.ui.graphics.Color.Transparent,
-                        contentColor = MiuixTheme.colorScheme.onSurfaceVariantSummary,
-                        selectedBackgroundColor = MiuixTheme.colorScheme.onSurface.copy(alpha = 0.10f),
-                        selectedContentColor = MiuixTheme.colorScheme.onSurface,
-                    ),
-                    minWidth = seg,
-                    maxWidth = seg,
-                    itemSpacing = 8.dp,
-                )
-            }
-            Spacer(Modifier.height(8.dp))
-            BhText(
-                // 2026-11-27 用户定稿：只说"怎么判"，不再带"更快/更稳"的评价性尾巴
-                if (SettingsState.bleFrameMode == 2) {
-                    "连续两帧信号强度都超过阈值时下发解锁指令"
-                } else {
-                    "只要检测到一次信号强度超过阈值即下发解锁指令"
-                },
-                slot = BhTextStyle.Footnote1,
-                color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
-                // 下 16dp：与上面控件的上 16dp 对称，让这句小字到底部分割线也是标准距离
-                modifier = Modifier.padding(start = 16.dp, end = 16.dp, bottom = 16.dp),
-            )
-        }
-        CardDivider()
-
         // ---- 优化解锁体验：66/660（10% 占空比）----
         // 3.5.1：只在「开开关 / 启动模块 App / 屏幕切换之后」三个瞬间写，
         // 被别的 App 改写后不再实时纠回（用户明确接受）。
@@ -253,16 +195,19 @@ private fun BlePickCard() {
         SliderPreference(
             value = SettingsState.bleScreenThreshold.toFloat(),
             onValueChange = { SettingsState.bleScreenThreshold = it.toInt() },
-            // 3.5.0：帧粒度不再按屏幕区分 ⇒ 这不再是"亮屏专用"阈值，标题简化
+            // 亮屏时用的解锁阈值（息屏走口袋阈值，见 ⑤ 卡）。4.8.0 删掉帧粒度后不再有"亮屏专用"的说法
             title = "解锁阈值",
             // 2026-11-26 用户：不再显示退出阈值，只留一句易懂的阈值方向说明。
             // 旧文案很长，会把行内右对齐的 valueText（-79 dBm）顶到小字末尾，看着很挤；
             // 缩成短句后与右侧数值拉开自然间距（与设置页 slider 同一观感）。
             summary = "数值越负越容易触发",
             valueText = "${SettingsState.bleScreenThreshold} dBm",
-            valueRange = -90f..-40f,
-            // -90..-40 步长 1 ⇒ 中间可取 49 个值
-            steps = 49,
+            // 2026-11-30 用户拍板：上界由 -40 收到 **-60**。
+            // -40~-59 那段实际不可用（人在车门外 1~3 m 也就 -50 上下，要求 ≥-40
+            // 永远触发不了），留在滑块上只是把有效行程压扁；收到 -60 后整条行程都能用。
+            valueRange = -90f..-60f,
+            // Compose 的 steps = 中间刻度数（不含两端）。-90..-60 跨 30、步长 1 ⇒ 30 段 ⇒ 29
+            steps = 29,
             onValueChangeFinished = {
                 XposedServiceGate.writeBleScreenThreshold(SettingsState.bleScreenThreshold)
             },
@@ -384,7 +329,77 @@ private fun startDeviceScan(
     }
 }
 
-// ---------------- ④ 自动上电 ----------------
+// ---------------- ⑥ 离车落锁（4.7.0 从③卡里独立出来；4.8.0 起排在自动上电之后）----------------
+
+/**
+ * 离车落锁卡：两个开关 + 「自定义落锁阈值」+ 落锁阈值滑块。
+ *
+ * 【落锁阈值是什么】信号跌破它即判"人走了"（状态机 `exit`，4.7.2 起单帧即算），
+ * 同时也是离车落锁的触发阈值之一。默认 = 解锁阈值 − 10 dB。
+ *
+ * 【为什么滑块上限是 `解锁阈值 − 1` 而不是 `解锁阈值`】阈值都是负数，
+ * "不许大于解锁阈值"= `落锁 <= 解锁`。但**相等时滞回带宽度为 0**：解完锁你绕到后备箱，
+ * RSSI 刚跌破解锁阈值，一帧就满足"离开"（4.7.2 起单帧即算）→ 立刻落锁。所以留 1 dB 缓冲。
+ */
+@Composable
+private fun BleLockCard() {
+    val on = SettingsState.bleEnabled
+    val lockOn = on && SettingsState.bleAutoLock
+    // 上限跟着"解锁阈值"走：解锁阈值一改，这里立即跟着收（写盘时还会再夹一次）
+    val maxLock = SettingsState.bleScreenThreshold - 1
+    // 未设置（<0 才算已设；0 是"未设置"哨兵）时显示默认值，避免滑块停在一个诡异位置
+    val shown = if (SettingsState.bleLockThreshold < 0) {
+        SettingsState.bleLockThreshold.coerceIn(-100, maxLock)
+    } else {
+        (SettingsState.bleScreenThreshold - 10).coerceIn(-100, maxLock)
+    }
+    BhCard {
+        SwitchPreference(
+            checked = SettingsState.bleAutoLock,
+            onCheckedChange = { XposedServiceGate.writeBleAutoLock(it) },
+            title = "离车自动落锁",
+            summary = "离开车辆后自动上锁（只锁BLE解锁过的车）",
+            enabled = on,
+        )
+        CardDivider()
+        // 「落锁下电」：下发的是 `CLOSEAIR`，但**实车确认它确实会让车下电**
+        // （2026-12-01 用户两次实测：18:45 与 19:57 落锁后车况均为 powerGear=1，且仪表断电）。
+        // 所以标题就叫「落锁下电」，小字说明实现路径，避免"关空调≠下电"的旧结论误导。
+        SwitchPreference(
+            checked = SettingsState.bleAutoLockPowerOff,
+            onCheckedChange = { XposedServiceGate.writeBleAutoLockPowerOff(it) },
+            title = "落锁下电",
+            summary = "通过关闭空调指令实现下电",
+            enabled = lockOn,
+        )
+        CardDivider()
+        SwitchPreference(
+            checked = SettingsState.bleLockCustom,
+            onCheckedChange = { XposedServiceGate.writeBleLockCustom(it) },
+            title = "自定义落锁阈值",
+            summary = "默认为解锁阈值-10db，可自定义",
+            enabled = lockOn,
+        )
+        CardDivider()
+        SliderPreference(
+            value = shown.toFloat(),
+            onValueChange = { SettingsState.bleLockThreshold = it.toInt() },
+            title = "落锁阈值",
+            summary = "数值越负越难判成已离开",
+            valueText = "$shown dBm",
+            valueRange = -100f..maxLock.toFloat(),
+            // 步长 1 dB：(上限 - 下限) 段 ⇒ 中间刻度数再减 1
+            steps = ((maxLock + 100) - 1).coerceAtLeast(1),
+            onValueChangeFinished = {
+                XposedServiceGate.writeBleLockThreshold(SettingsState.bleLockThreshold)
+            },
+            enabled = lockOn && SettingsState.bleLockCustom,
+            hapticEffect = SliderDefaults.SliderHapticEffect.Step,
+        )
+    }
+}
+
+// ---------------- ⑤ 自动上电（4.8.0 挪到离车落锁上方）----------------
 
 @Composable
 private fun BleAutoPowerCard() {
@@ -421,47 +436,30 @@ private fun BleAutoPowerCard() {
     }
 }
 
-// ---------------- ⑤ 息屏解锁 / 夜间可用 / 口袋模式（3.5.0 合并成一张卡）----------------
+// ---------------- ④ 夜间可用 / 口袋模式（3.5.0 合并成一张卡；4.5.0 去掉息屏开关）----------------
 
 @Composable
 private fun BleScreenCard() {
-    // 依赖链：夜间/口袋只在"息屏也判"的前提下才有意义（亮屏时系统本来就照常扫）。
-    val canScreenOff = SettingsState.bleEnabled
-    val dependent = canScreenOff && SettingsState.bleScreenOff
+    // 4.5.0：息屏**恒判**（「息屏BLE解锁」开关已删除，用户 2026-12-01 拍板）。
+    // 所以夜间/口袋不再是"附属项"——只要总开关开着就能用，不需要任何前置开关。
+    // 息屏侧现在唯一的开关就是「夜间可用」：系统 22:00 停扫，开了才整夜扫。
+    val on = SettingsState.bleEnabled
     BhCard {
-        SwitchPreference(
-            checked = SettingsState.bleScreenOff,
-            onCheckedChange = { XposedServiceGate.writeBleScreenOff(it) },
-            title = "息屏BLE解锁",
-            summary = "让息屏状态也能解锁",
-            enabled = canScreenOff,
-        )
-        CardDivider()
-        // 夜间限制只发生在"息屏 + 夜间"，所以息屏解锁关着时直接置灰（2026-11-26 用户要求）。
         SwitchPreference(
             checked = SettingsState.bleNight,
             onCheckedChange = { XposedServiceGate.writeBleNight(it) },
             title = "夜间可用",
-            summary = if (!SettingsState.bleScreenOff) {
-                "需先打开「息屏BLE解锁」：夜间限制只在息屏时才生效"
-            } else {
-                // 2026-11-27 用户定稿：一句话说清"做什么 + 代价"
-                "22:00~6:00息屏时保持扫描，会增加夜间功耗"
-            },
-            enabled = dependent,
+            // 2026-11-27 用户定稿：一句话说清"做什么 + 代价"
+            summary = "22:00~6:00息屏时保持扫描，会增加夜间功耗",
+            enabled = on,
         )
         CardDivider()
-        // 口袋模式的语义是"息屏时用更宽松的阈值"，息屏解锁关着时它没有意义 —— 同样置灰。
         SwitchPreference(
             checked = SettingsState.blePocket,
             onCheckedChange = { XposedServiceGate.writeBlePocket(it) },
             title = "口袋模式",
-            summary = if (!SettingsState.bleScreenOff) {
-                "需先打开「息屏BLE解锁」：口袋模式只在息屏时生效"
-            } else {
-                "息屏时视为在口袋，改用宽松阈值"
-            },
-            enabled = dependent,
+            summary = "息屏时视为在口袋，改用宽松阈值",
+            enabled = on,
         )
         CardDivider()
         SliderPreference(
@@ -470,18 +468,18 @@ private fun BleScreenCard() {
             title = "口袋模式解锁阈值",
             summary = "数值越负越容易触发",
             valueText = "${SettingsState.blePocketThreshold} dBm",
-            valueRange = -90f..-40f,
-            steps = 49,
+            valueRange = -90f..-60f,
+            steps = 29,
             onValueChangeFinished = {
                 XposedServiceGate.writeBlePocketThreshold(SettingsState.blePocketThreshold)
             },
-            enabled = dependent && SettingsState.blePocket,
+            enabled = on && SettingsState.blePocket,
             hapticEffect = SliderDefaults.SliderHapticEffect.Step,
         )
     }
 }
 
-// ---------------- ⑧ 信号强度 ----------------
+// ---------------- ⑦ 信号强度 ----------------
 
 @Composable
 private fun BleSignalCard() {
@@ -531,7 +529,7 @@ private fun BleSignalCard() {
     }
 }
 
-// ---------------- ⑦ 扫描参数（只读诊断，3.5.0 新增；3.5.1 收成一行）----------------
+// ---------------- ⑧ 扫描参数（只读诊断，3.5.0 新增；3.5.1 收成一行）----------------
 
 /**
  * 扫描参数卡片读到的系统值。

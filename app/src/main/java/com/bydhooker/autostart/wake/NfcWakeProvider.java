@@ -129,7 +129,7 @@ public class NfcWakeProvider extends ContentProvider {
         return out;
     }
 
-    /** 落进模块 App 自己的 events.log（512 KB 滚动，见 EventLog）。 */
+    /** 落进模块 App 自己的 events.log（256 KB 滚动，见 EventLog）。 */
     private static void log(String tag, String fields) {
         try {
             EventLog.INSTANCE.logExternal("INFO", tag, fields);

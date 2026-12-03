@@ -12,7 +12,7 @@ import java.io.File;
  *
  * 【变更】原先自己落盘 `files/bydhooker-nfc/tsm-nfc.log`（256 KB 滚动 `.1`），
  * 与就地执行层的 `files/bydhooker/events.log` 两份并存 —— 用户反馈日志份数太多。
- * 现在改为**委托 [EventLog]**：同一份 `events.log`、同一个 512 KB 上限与裁剪策略，
+ * 现在改为**委托 [EventLog]**：同一份 `events.log`、同一个 256 KB 上限与裁剪策略，
  * 事件名加 `TSM_` 前缀区分来源，logcat Tag 不变。
  *
  * 【为什么安全】

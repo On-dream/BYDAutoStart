@@ -13,7 +13,10 @@ import io.github.libxposed.api.XposedInterface;
 /**
  * 收扫描结果 → 判身份 → 判阈值（`docs/46` §5、§6.1）。
  *
- * 【目标】`com.android.bluetooth.ble.app.MiuiThirdPartAppScanManager$e#onScanResult(ILandroid/bluetooth/le/ScanResult;)V`
+ * 【目标】`ble.app.<回调类>#onScanResult(ILandroid/bluetooth/le/ScanResult;)V`
+ * OS4 是 `MiuiThirdPartAppScanManager$e`（内部类），OS3 是 `h6`（**顶层类**，
+ * `class h6 extends ScanCallback`，由 `j6.r()` 返回）。两者的名字没有任何关系，
+ * 靠 {@link BleTargets#scans()} 的顺序探测拿到，命中后把真实类名写进日志。
  *
  * 【必须在方法入口取】
  * 方法内部还会走 `checkNotifyApp()`、地址黑白名单、按包分发等逻辑，命中不了就 `return`。
@@ -25,16 +28,32 @@ import io.github.libxposed.api.XposedInterface;
  */
 public final class BleScanHook implements XposedInterface.Hooker {
 
-    public static final String TARGET_CLASS =
-            "com.android.bluetooth.ble.app.MiuiThirdPartAppScanManager$e";
     public static final String TARGET_METHOD = "onScanResult";
+
+    /** 实际命中的类名（装配日志 / ble.ready 用）。空串 = 没挂上。 */
+    private static volatile String sHitClass = "";
+
+    /** 已挂过 onScanResult 的类名 —— 甲（候选名表）与乙（框架锚点）共用，**绝不重复挂**。 */
+    private static final java.util.Set<String> sHooked =
+            java.util.concurrent.ConcurrentHashMap.newKeySet();
 
     private BleScanHook() {
     }
 
-    public static boolean install(XposedInterface xi, ClassLoader cl) {
+    public static String hitClass() {
+        return sHitClass;
+    }
+
+    /**
+     * 在**指定的类**上挂 `onScanResult(int, ScanResult)`（乙路径用：类从框架锚点的
+     * arg2 运行时类型拿到，不查候选表）。同一个类只会挂一次。
+     *
+     * @return 是否可用（已挂过也算 true）
+     */
+    public static boolean installOn(XposedInterface xi, Class<?> cls, String src) {
+        String cn = cls.getName();
+        if (!sHooked.add(cn)) return true;
         try {
-            Class<?> cls = cl.loadClass(TARGET_CLASS);
             Method target = null;
             for (Method m : cls.getDeclaredMethods()) {
                 if (!TARGET_METHOD.equals(m.getName())) continue;
@@ -46,23 +65,46 @@ public final class BleScanHook implements XposedInterface.Hooker {
                 }
             }
             if (target == null) {
-                BleEnv.warn("BLE_HOOK_MISS", TARGET_CLASS + "#" + TARGET_METHOD + " 未找到");
+                sHooked.remove(cn);
                 return false;
             }
             target.setAccessible(true);
             xi.hook(target).intercept(new BleScanHook());
-            BleEnv.log("BLE_HOOK_OK", "扫描回调已挂：" + TARGET_CLASS + "#" + TARGET_METHOD);
+            sHitClass = cn;
+            BleEnv.log("BLE_HOOK_OK", "扫描回调已挂：" + cn + "#" + TARGET_METHOD
+                    + "|来源=" + src + "|" + BleTargets.fingerprint());
             return true;
         } catch (Throwable t) {
-            BleEnv.warn("BLE_HOOK_MISS", "扫描回调失败：" + t.getClass().getSimpleName()
-                    + "|" + t.getMessage());
+            sHooked.remove(cn);
+            BleEnv.warn("BLE_HOOK_MISS", "扫描回调挂载失败（" + src + "）：" + cn + "|"
+                    + t.getClass().getSimpleName() + "|" + BleTargets.fingerprint());
             return false;
         }
+    }
+
+    public static boolean install(XposedInterface xi, ClassLoader cl) {
+        StringBuilder tried = new StringBuilder();
+        for (String cn : BleTargets.scans()) {
+            if (tried.length() > 0) tried.append(',');
+            tried.append(BleTargets.shortName(cn));
+            try {
+                Class<?> cls = cl.loadClass(cn);
+                if (installOn(xi, cls, "候选表")) return true;
+            } catch (Throwable t) {
+                // 本版本没有这个类名 → 静默试下一个
+            }
+        }
+        BleEnv.warn("BLE_HOOK_MISS", "扫描回调全部候选失败|试过=" + tried
+                + "|" + BleTargets.fingerprint());
+        return false;
     }
 
     @Override
     public Object intercept(XposedInterface.Chain chain) throws Throwable {
         try {
+            // Context 兜底（4.1.1）：扫描回调实例 → 管理器 → 本包 Context。
+            // hasCtx() 是一次 volatile 读；没拿到时才进引用遍历（内部 3 s 节流）。
+            if (!BleEnv.hasCtx()) BleEnv.tryAttachFrom(chain.getThisObject());
             Object a1 = chain.getArg(1);
             if (a1 instanceof ScanResult) onResult((ScanResult) a1);
         } catch (Throwable t) {
@@ -90,48 +132,59 @@ public final class BleScanHook implements XposedInterface.Hooker {
 
         final boolean screenOn = BleEnv.screenOn();
         final boolean judge = BleConfig.INSTANCE.shouldJudge(screenOn);
-        // 帧粒度（3.5.0）：用户在设置页选「单帧 / 双帧」，**与屏幕状态无关**。
-        // 单帧路径不查车况、零额外延迟（原因见 BleHitDetector.onFrame）。
-        final boolean singleFrame = BleConfig.INSTANCE.singleFrame();
         final int rssi = r.getRssi();
         final int enter = BleConfig.INSTANCE.enterFor(screenOn);
         final long now = System.currentTimeMillis();
         BleHitDetector.Verdict v =
-                BleHitDetector.INSTANCE.onFrame(now, rssi, enter, judge, singleFrame);
+                BleHitDetector.INSTANCE.onFrame(now, rssi, enter, judge);
 
         if (v.getHit()) {
-            int exit = BleConfig.INSTANCE.exitFor(enter);
-            BleEnv.log("BLE_HIT", "命中|rssi=" + rssi + "|enter=" + enter + "|exit=" + exit
-                    + "|hits=" + v.getHits() + "|屏=" + (screenOn ? "亮" : "灭")
-                    + "|口袋=" + ConfigStore.INSTANCE.getBlePocket()
-                    + (singleFrame ? "|单帧" : "|双帧")
-                    + (v.getNeedPowerCheck() ? "|无接近证据" : ""));
-            // 车已经上电了还去解锁：物理上多余，也是状态机推断失手时的最后一道闸。
-            // 状态机此时已进入 TRIGGERED（"我们来过"这件事记住了），不会因为跳过下发而反复命中。
-            long hold = BleHitDetector.INSTANCE.powerHoldRemainMs(now);
-            if (hold > 0) {
-                BleEnv.log("BLE_SKIP", "车已上电（抑制剩余 " + (hold / 1000)
-                        + " s），本次命中不下发解锁");
-                return;
+            BleEnv.log("BLE_HIT", "命中|rssi=" + rssi + "|enter=" + enter
+                    + "|exit=" + BleConfig.INSTANCE.exitFor(enter)
+                    + "|屏=" + (screenOn ? "亮" : "灭")
+                    + "|口袋=" + ConfigStore.INSTANCE.getBlePocket());
+            // 是否下发交给执行层（BleLocalExec.runFlow）：那里会做**车速校验**
+            // （4.6.0 起默认常开，speed > 2 km/h 不解锁）。
+            final boolean accepted = BleLocalExec.onHit(now);
+            // 离车落锁（4.3.0）：命中这一刻就开一个新会话并起 18 s 计时 ——
+            // 不能等"下一帧"，因为解锁后立刻走开就再也不会有帧来了。
+            //
+            // 【4.9.4 修】只有**真正投递成功**才重置落锁会话。原来这里无条件调用，
+            // 于是"解锁被 IN_FLIGHT 丢掉"和"落锁会话被重置"会同时发生 ——
+            // 没解成锁，18 s 后却可能照样落锁（docs/54 §2）。
+            if (accepted) {
+                BleAutoLock.onUnlocked();
+            } else {
+                BleEnv.log("BLE_SKIP", "命中未投递（上一次下发还在跑）→ 不重置落锁会话");
             }
-            // 没有接近证据的命中：先让执行层查一次车况再决定（见 BleLocalExec.runFlow）。
-            // 亮屏时状态机已复位，「息屏可用」关着时离车全程零帧 —— RSSI 无法区分
-            // "人从外面走过来"和"人本来就在车里"，只能靠"车熄火没有"裁一次。
-            BleLocalExec.onHit(now, v.getNeedPowerCheck());
             return;
         }
+
+        // 只在"还没解锁（IDLE）且人还在走近（rssi < enter）"时预取车况基线（docs/49 §9.3）：
+        //   · 已解锁/在车里（TRIGGERED）⇒ 一次都不查；
+        //   · 人已经在阈值以上（马上要命中）⇒ 也没必要查，查完也来不及用；
+        //   · 只有"感受到车、但还没到门口"这一段是预取的窗口 —— 走到门边时缓存已热。
+        // 命中那一帧不预取：runFlow 会自己现场查。
+        if (v.getState() == BleHitDetector.State.IDLE && rssi < enter) {
+            BleStatusCache.primeIfStale();
+        }
+
+        // 复位（gap 断帧 / 单帧 < exit）已由状态机自己记日志（BLE_GAP_RESET / BLE_DISARM），
+        // 这里不再重复打一行；但它是"人已离开"最直接的证据，立刻触发落锁（不等 18 s 计时）。
         if (v.getReset()) {
-            BleEnv.log("BLE_RESET", "离开已确认，复位待机（可再次解锁）|rssi=" + rssi
-                    + "|exit=" + BleConfig.INSTANCE.exitFor(enter));
+            BleAutoLock.onLeftConfirmed("状态机判定已离开");
             return;
         }
+
+        // 仍在已解锁态 ⇒ 人还在附近，把 18 s 空闲计时间往后推。
+        if (v.getState() == BleHitDetector.State.TRIGGERED) BleAutoLock.onFrameSeen();
+
         if (v.getSuppressed()) {
             BleEnv.log("BLE_SUPPRESS", "命中被 30 s 最小间隔挡下|rssi=" + rssi);
             return;
         }
         // 常规帧：限流（5 s 一行），格式固定便于肉眼扫
         BleEnv.frame("rssi=" + rssi + "|enter=" + enter + "|state=" + v.getState()
-                + "|hits=" + v.getHits() + "|屏=" + (screenOn ? "亮" : "灭")
-                + (v.getLost() ? "|lost" : ""));
+                + "|屏=" + (screenOn ? "亮" : "灭"));
     }
 }

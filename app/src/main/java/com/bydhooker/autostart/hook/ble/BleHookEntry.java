@@ -51,9 +51,30 @@ public final class BleHookEntry {
         BleEnv.log("BLE_INIT", "装配开始|apk=" + moduleApkPath + "|dir=" + filesDir
                 + "|sp=" + (sp != null));
 
-        boolean f = BleFilterHook.install(xi, cl);
-        boolean s = BleScanHook.install(xi, cl);
+        // 排障开关（docs/48 §4 R1）：`files/bydhooker/anchor.force` 存在时**跳过甲**、只走乙。
+        // 用于在本机（甲的候选表本来就能命中）验证乙的定位逻辑，不改配置、不加设置项，
+        // `adb shell su -c 'touch /data/user_de/0/com.xiaomi.bluetooth/files/bydhooker/anchor.force'`
+        boolean forceAnchor = new File(new File(filesDir, "bydhooker"), "anchor.force").exists();
+
+        boolean f = false;
+        boolean s = false;
+        if (!forceAnchor) {
+            f = BleFilterHook.install(xi, cl);
+            s = BleScanHook.install(xi, cl);
+        }
         BleScanPolicyHook.install(xi, cl);
+
+        // 方案乙（docs/48 §5）：甲（候选名表）有任一项 MISS 时挂框架锚点。
+        // 锚点不认混淆名，靠 `BluetoothLeScanner#startScan` 入参拿 filter 与回调；
+        // 甲的 scan 若已挂上，锚点会因为共用去重表而不会重复挂同一个方法。
+        boolean anchor = false;
+        if (forceAnchor || !f || !s) {
+            try {
+                anchor = BleAnchorHook.install(xi);
+            } catch (Throwable t) {
+                BleEnv.warn("BLE_HOOK_MISS", "框架锚点装配异常：" + t.getClass().getSimpleName());
+            }
+        }
 
         // 执行层异步装配：解密凭据 + 解 so 要几百毫秒，不能压住注入回调
         try {
@@ -62,7 +83,27 @@ public final class BleHookEntry {
             BleEnv.warn("BLE_INIT_ERR", "执行层装配投递失败：" + t.getClass().getSimpleName());
         }
 
-        BleEnv.log("BLE_INIT", "装配完成|filter=" + f + "|scan=" + s);
+        BleEnv.log("BLE_INIT", "装配完成|filter=" + f + "|scan=" + s
+                + "|anchor=" + anchor + (anchor ? "（乙：等首个会话）" : ""));
+
+        // 定位结果单独一行：甲靠"候选名表 + 顺序探测"、乙靠"框架锚点 + 类型形状"，
+        // 所以必须留下**这台机器实际命中了哪条路 / 哪个类名**，否则现场只能靠猜。
+        // 排障时先看这一行：一行就能判断跑的是哪套混淆名、哪个点没挂上。
+        // anchor=1 且 filter/scan 显示 anchor ⇒ 走的是乙，真实类名在 BLE_SESSION 那行里。
+        final String loc = "filter=" + (f ? BleTargets.shortName(BleFilterHook.hitClass())
+                    : anchor ? "anchor" : "-")
+                + "|scan=" + (s ? BleTargets.shortName(BleScanHook.hitClass())
+                    : anchor ? "anchor" : "-")
+                + "|mgr=" + BleTargets.shortName(BleScanPolicyHook.mgrHitClass())
+                + "|rcv=" + BleTargets.shortName(BleScanPolicyHook.rcvHitClass())
+                + "|isAllowScan=" + (BleScanPolicyHook.allowScanHooked() ? 1 : 0)
+                + "|anchor=" + (anchor ? 1 : 0)
+                + (forceAnchor ? "|force=1" : "");
+        // loc 在前、fingerprint 在末尾：4.0.3 时 fingerprint 的字段名是 `sdk=`，被掩码
+        // 关键字 `dk` 命中后会把值吃到行尾（`|` 不算分隔符），整行只剩 `命中|sdk=***`。
+        // 4.0.5 已把该字段改名 `api=`（见 BleTargets.fingerprint 注释），掩码不再命中；
+        // 顺序保留"定位信息优先"，行尾放版本指纹，读起来也更顺手。
+        BleEnv.log("BLE_LOCATOR", "命中|" + loc + "|" + BleTargets.fingerprint());
 
         // 文件副本：只给排障用（adb/root 可直接看），判定依据是 BleEnv 写的 Settings.Global
         try {
@@ -70,7 +111,8 @@ public final class BleHookEntry {
             dir.mkdirs();
             java.io.File ready = new java.io.File(dir, "ble.ready");
             java.io.FileOutputStream out = new java.io.FileOutputStream(ready);
-            out.write(("1|filter=" + f + "|scan=" + s + "|ts=" + System.currentTimeMillis())
+            out.write(("1|filter=" + f + "|scan=" + s + "|anchor=" + anchor + "|" + loc
+                    + "|" + BleTargets.fingerprint() + "|ts=" + System.currentTimeMillis())
                     .getBytes("UTF-8"));
             out.close();
         } catch (Throwable ignored) {

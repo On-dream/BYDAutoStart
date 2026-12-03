@@ -72,33 +72,75 @@ object CommandSender {
      * 同样**只看受理**：`code == "0"` → SEND；否则 SEND_FAIL。绝不重试。
      * 调用线程必须是网络线程（本方法同步阻塞）。
      */
-    fun sendUnlock(cred: Credential): Boolean = try {
+    fun sendUnlock(cred: Credential): Boolean =
+        sendCommand(cred, BridgeContract.CMD_UNLOCK, "{}", "解锁")
+
+    /**
+     * 下发**上锁**（4.3.0，docs/50）。`commandType = LOCKDOOR`、`controlParamsMap = "{}"`，
+     * 与 [sendUnlock] 只差命令字（同一条 watch 通道、同样 10 个字段）。
+     *
+     * 证据：车控 App `WatchCloud.CMD_TYPE` `lock→LOCKDOOR`；官方 App
+     * `CONTROL_COMMAND_TYPE_DOOR_LOCK = LOCKDOOR`；官方云控 `LOCKDOOR/1002` 阳性对照全链成功。
+     *
+     * @return true = 云端受理（`code==0`）。**不重试**，执行结果由车况复核另行判断。
+     */
+    fun sendLock(cred: Credential): Boolean =
+        sendCommand(cred, BridgeContract.CMD_LOCK, "{}", "上锁")
+
+    /**
+     * 下发**落锁下电**（4.3.0，docs/50）—— 实际报文是 `CLOSEAIR`。
+     *
+     * 【4.8.0 语义更正】早前注释写的是"这只是对下电的近似、不得声称已下电"。
+     * 但 2026-12-01 两次实车（18:45 / 19:57）都证实：上电驻车态下发 `CLOSEAIR` 之后
+     * `powerGear` 从 3 掉到 1、仪表断电，**它确实会让整车下电**。
+     * 所以面向用户的日志/UI 统一叫「落锁下电」，仅在引用车控 App 回执原文时保留「已确认空调」。
+     *
+     * `controlParamsMap` 用 17 个全零的 AC 参数，与车控 App 的 `WatchCloud.ZERO_PARAMS`
+     * 逐字节一致（这是它发 `off` 时实际用的参数）。
+     */
+    fun sendCloseAir(cred: Credential): Boolean =
+        sendCommand(cred, BridgeContract.CMD_CLOSE_AIR, AC_PARAMS_MAP, "落锁下电")
+
+    /**
+     * 统一的下发骨架：构造内层报文 → `remoteControl` → **只看受理**（`code=="0"`）。
+     *
+     * 三条硬约束对所有命令一致：只发一次、不重试、`respondData` 不用于判成功。
+     * 调用线程必须是网络线程（本方法同步阻塞）。
+     *
+     * @param label 中文动作名，只用于日志（"解锁"/"上锁"/"落锁下电"）
+     */
+    private fun sendCommand(
+        cred: Credential,
+        commandType: String,
+        paramsMap: String,
+        label: String,
+    ): Boolean = try {
         val res = WatchRequest.remoteControl(
-            commandInnerMap(cred, BridgeContract.CMD_UNLOCK, "{}"), cred)
+            commandInnerMap(cred, commandType, paramsMap), cred)
         when {
             res == null -> {
-                EventLog.error("SEND_FAIL", "解锁下发失败（码：报文构造失败），不会自动重试")
+                EventLog.error("SEND_FAIL", "$label 下发失败（码：报文构造失败），不会自动重试")
                 false
             }
             res.body == null -> {
                 val code = if (res.httpCode > 0) res.httpCode.toString() else "网络异常"
-                EventLog.error("SEND_FAIL", "解锁下发失败（码：$code），不会自动重试")
+                EventLog.error("SEND_FAIL", "$label 下发失败（码：$code），不会自动重试")
                 false
             }
             else -> {
                 val code = res.body.optString("code", "")
                 if (code == "0") {
-                    EventLog.info("SEND", "已下发解锁指令（OPENDOOR）")
+                    EventLog.info("SEND", "已下发${label}指令（$commandType）")
                     true
                 } else {
                     EventLog.error("SEND_FAIL",
-                        "解锁下发失败（码：${code.ifEmpty { "未知" }}），不会自动重试")
+                        "$label 下发失败（码：${code.ifEmpty { "未知" }}），不会自动重试")
                     false
                 }
             }
         }
     } catch (t: Throwable) {
-        EventLog.error("SEND_FAIL", "解锁下发失败（码：${t.javaClass.simpleName}），不会自动重试")
+        EventLog.error("SEND_FAIL", "$label 下发失败（码：${t.javaClass.simpleName}），不会自动重试")
         false
     }
 
@@ -175,15 +217,9 @@ object CommandSender {
             if (ok) IslandEvent.TYPE_VERIFY_OK else IslandEvent.TYPE_VERIFY_PENDING,
             wallTs, 0L, "", System.currentTimeMillis() - wallTs,
         )
-        // 车已上电 → 通知 BLE 判定别再重复解锁（仅在本进程跑过 BLE 判定时生效，
-        // 见 BleHitDetector.markPoweredOn 的守卫）。2026-11-26 实车：「车内亮屏又解锁」
-        // 的最后一道闸门，不依赖任何 RSSI 推断。
-        if (ok) {
-            try {
-                BleHitDetector.markPoweredOn()
-            } catch (_: Throwable) {
-            }
-        }
+        // 4.2.0：这里原来会调 BleHitDetector.markPoweredOn()（上电后 10 min 抑制 BLE 再解锁）。
+        // 上电抑制已整条删除（docs/49 §5）—— 拦截权改由用户可选的「解锁前校验车况」承担，
+        // 见 BleLocalExec.runFlow ⓪ 段。不要再往状态机里塞"车况记忆"。
         return ok
     }
 

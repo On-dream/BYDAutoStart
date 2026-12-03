@@ -130,23 +130,33 @@ object ConfigStore {
     // ---- BLE 接近解锁（`docs/46` §7；2026-11-25）----
     //
     // 与 NFC 同理：每个执行进程各读一份 remote prefs 快照。**默认值以"不改变既有行为"为准**：
-    // 总开关关、自动上电关、夜间关、口袋关；只有「息屏可用」默认开（系统本来就在扫，判定本身零成本）。
+    // 总开关关、自动上电关、夜间关、口袋关。
+    // （4.5.0 起息屏恒判，原先的「息屏可用」开关已删除。）
     @Volatile var bleEnabled: Boolean = false
         private set
     @Volatile var bleAutoPower: Boolean = false
         private set
     @Volatile var blePowerMode: String = "M1"
         private set
-    /** 息屏解锁：息屏时仍参与判定。默认关。 */
-    @Volatile var bleScreenOff: Boolean = false
-        private set
-
-    /** 解锁判定粒度：1 = 单帧，2 = 双帧（与屏幕状态无关）。默认 [BridgeContract.DEF_BLE_FRAME_MODE]。 */
-    @Volatile var bleFrameMode: Int = BridgeContract.DEF_BLE_FRAME_MODE
-        private set
 
     /** 优化解锁体验：锁定 66/660（10% 占空比）并被改写后重写。默认关。 */
     @Volatile var bleBoost: Boolean = false
+        private set
+
+    /** 离车落锁（4.3.0）：人离开后自动 LOCKDOOR。默认关。 */
+    @Volatile var bleAutoLock: Boolean = BridgeContract.DEF_BLE_AUTO_LOCK
+        private set
+
+    /** 落锁下电（4.3.0；下发 CLOSEAIR，实车确认会下电，见 `BridgeContract.CMD_CLOSE_AIR`）。默认关，依赖 [bleAutoLock]。 */
+    @Volatile var bleAutoLockPowerOff: Boolean = BridgeContract.DEF_BLE_AUTO_LOCK_POWER_OFF
+        private set
+
+    /** 自定义落锁阈值（4.7.0）：关 = 用 `解锁阈值 - 10 dB`。 */
+    @Volatile var bleLockCustom: Boolean = BridgeContract.DEF_BLE_LOCK_CUSTOM
+        private set
+
+    /** 落锁阈值绝对值（dBm，负数）。0 = 未设置。不得大于解锁阈值。 */
+    @Volatile var bleLockThreshold: Int = BridgeContract.DEF_BLE_LOCK_THRESHOLD
         private set
     @Volatile var blePocket: Boolean = false
         private set
@@ -215,9 +225,11 @@ object ConfigStore {
         (all[BridgeContract.KEY_BLE_ENABLED] as? Boolean)?.let { bleEnabled = it }
         (all[BridgeContract.KEY_BLE_AUTO_POWER] as? Boolean)?.let { bleAutoPower = it }
         (all[BridgeContract.KEY_BLE_POWER_MODE] as? String)?.let { if (it.isNotEmpty()) blePowerMode = it }
-        (all[BridgeContract.KEY_BLE_SCREEN_OFF] as? Boolean)?.let { bleScreenOff = it }
-        (all[BridgeContract.KEY_BLE_FRAME_MODE] as? Number)?.let { bleFrameMode = it.toInt() }
         (all[BridgeContract.KEY_BLE_BOOST] as? Boolean)?.let { bleBoost = it }
+        (all[BridgeContract.KEY_BLE_AUTO_LOCK] as? Boolean)?.let { bleAutoLock = it }
+        (all[BridgeContract.KEY_BLE_AUTO_LOCK_POWER_OFF] as? Boolean)?.let { bleAutoLockPowerOff = it }
+        (all[BridgeContract.KEY_BLE_LOCK_CUSTOM] as? Boolean)?.let { bleLockCustom = it }
+        (all[BridgeContract.KEY_BLE_LOCK_THRESHOLD] as? Number)?.let { bleLockThreshold = it.toInt() }
         (all[BridgeContract.KEY_BLE_POCKET] as? Boolean)?.let { blePocket = it }
         (all[BridgeContract.KEY_BLE_NIGHT] as? Boolean)?.let { bleNight = it }
         (all[BridgeContract.KEY_BLE_SCREEN_THRESHOLD] as? Number)?.let { bleScreenThreshold = it.toInt() }
@@ -255,10 +267,13 @@ object ConfigStore {
             BridgeContract.KEY_BLE_ENABLED -> bleEnabled = asBool(raw) ?: bleEnabled
             BridgeContract.KEY_BLE_AUTO_POWER -> bleAutoPower = asBool(raw) ?: bleAutoPower
             BridgeContract.KEY_BLE_POWER_MODE -> blePowerMode = asString(raw) ?: "M1"
-            BridgeContract.KEY_BLE_SCREEN_OFF -> bleScreenOff = asBool(raw) ?: bleScreenOff
-            BridgeContract.KEY_BLE_FRAME_MODE ->
-                bleFrameMode = asInt(raw) ?: BridgeContract.DEF_BLE_FRAME_MODE
             BridgeContract.KEY_BLE_BOOST -> bleBoost = asBool(raw) ?: bleBoost
+            BridgeContract.KEY_BLE_AUTO_LOCK -> bleAutoLock = asBool(raw) ?: bleAutoLock
+            BridgeContract.KEY_BLE_AUTO_LOCK_POWER_OFF ->
+                bleAutoLockPowerOff = asBool(raw) ?: bleAutoLockPowerOff
+            BridgeContract.KEY_BLE_LOCK_CUSTOM -> bleLockCustom = asBool(raw) ?: bleLockCustom
+            BridgeContract.KEY_BLE_LOCK_THRESHOLD ->
+                bleLockThreshold = asInt(raw) ?: BridgeContract.DEF_BLE_LOCK_THRESHOLD
             BridgeContract.KEY_BLE_POCKET -> blePocket = asBool(raw) ?: blePocket
             BridgeContract.KEY_BLE_NIGHT -> bleNight = asBool(raw) ?: bleNight
             BridgeContract.KEY_BLE_SCREEN_THRESHOLD -> bleScreenThreshold =
@@ -270,7 +285,44 @@ object ConfigStore {
             else -> return
         }
         // 配置键（非凭据）无敏感值，落值便于真机核对类型/取值
-        EventLog.debug("CONFIG", "配置更新：$key=$raw（${raw?.javaClass?.simpleName ?: "缺失"}）")
+        logConfig(key, raw)
+    }
+
+    // ---- 配置回显日志：窗口合并（2026-12-03）----
+
+    /**
+     * 待合并的配置项（`key=值(类型)`）。
+     *
+     * 【为什么合并】框架在冷启动时会一次性推送全部配置键，原实现每键写一行 —— 实测
+     * 每次冷启动固定 20 行、一天 25 次 ≈ 500 行，而信息量与"当前生效的配置快照"
+     * 完全等价，合一行即可。合并窗口 800 ms（推送集中在启动瞬间，远小于该窗口）。
+     */
+    private val pendingCfg = ArrayList<String>()
+    private val cfgLock = Any()
+
+    @Volatile private var cfgFlushScheduled = false
+
+    private fun logConfig(key: String, raw: Any?) {
+        val type = raw?.javaClass?.simpleName ?: "缺失"
+        synchronized(cfgLock) { pendingCfg.add("$key=$raw($type)") }
+        if (cfgFlushScheduled) return
+        cfgFlushScheduled = true
+        // 短命 daemon 线程：不占常驻资源，也不需要 IO 线程那套队列（一天仅 25 次）。
+        Thread({
+            try {
+                Thread.sleep(800L)
+            } catch (_: InterruptedException) {
+            }
+            val items: String
+            synchronized(cfgLock) {
+                cfgFlushScheduled = false
+                items = pendingCfg.joinToString(", ")
+                pendingCfg.clear()
+            }
+            if (items.isNotEmpty()) {
+                EventLog.debug("CONFIG", "配置已加载：" + items)
+            }
+        }, "bydhooker-cfg-log").apply { isDaemon = true }.start()
     }
 
     /** 类型容错：Boolean / "true" / 1 都认；其余 null。 */

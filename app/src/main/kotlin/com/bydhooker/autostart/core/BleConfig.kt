@@ -18,6 +18,25 @@ object BleConfig {
     fun armed(): Boolean = ConfigStore.bleEnabled && ConfigStore.bleMac.isNotEmpty()
 
     /**
+     * 解锁后**抑制"跌破 exit 就判离开"**的窗口长度（4.9.5，`docs/54`）。
+     *
+     * 取"开门上电的窗口期"（`ConfigStore.windowSeconds`，默认 60 s），与是否打开
+     * 「BLE解锁自动上电」无关 —— 这是时间上的"人刚解锁、正在走过去"，不是上电功能的一部分。
+     *
+     * 【只抑制 exit，不抑制 gap（断帧 30 s）】两者性质不同：
+     * · `exit` 是**噪声证据**：刚解锁时人在走动/掏兜/身体遮挡，本次实车 -74 → -91 → -81
+     *   摆动 ±24 dB，单帧尖峰毫无意义；
+     * · `gap` 是**物理证据**：车一直在播，30 s 一帧都收不到只可能是人走出链路预算（约 30 m 外）。
+     *   这跟"刚解锁 3 秒"没有因果关系，不该被窗口期否定。
+     *
+     * 所以：窗口内 exit 不作数（状态保留 TRIGGERED），gap 照常复位。
+     */
+    fun lockQuietMs(): Long {
+        val sec = ConfigStore.windowSeconds
+        return (if (sec > 0) sec else 60) * 1000L
+    }
+
+    /**
      * 当前生效的进入阈值。
      *
      * 口袋 = 息屏（`D46-7`）：息屏时人体遮挡更严重，用更宽松的口袋阈值。
@@ -27,37 +46,44 @@ object BleConfig {
         if (!screenOn && ConfigStore.blePocket) ConfigStore.blePocketThreshold
         else ConfigStore.bleScreenThreshold
 
-    /** 退出阈值（不上屏，防用户配成"退出比进入还严"）。 */
-    fun exitFor(enter: Int): Int = enter - BridgeContract.BLE_EXIT_DELTA_DB
+    /**
+     * 退出（落锁）阈值。默认 `enter - 10`；用户可在「自定义落锁阈值」里改成绝对值。
+     *
+     * 【为什么要夹到 `enter - 1`】阈值都是负数，"不允许大于解锁阈值"翻译过来是
+     * `exit <= enter`。但**相等时滞回带宽度为 0**：解完锁你绕到后备箱（RSSI 刚跌破 enter），
+     * 连续两帧就满足"离开"条件 → 立刻落锁。所以下限取 `enter - 1`，保证至少有 1 dB 缓冲带。
+     *
+     * 自定义值还会与**当前生效**的 enter 夹一次：息屏用口袋阈值（更宽松）时，
+     * 一个按亮屏阈值定的落锁值可能反而"高于"口袋 enter，这里兜住。
+     */
+    fun exitFor(enter: Int): Int {
+        if (ConfigStore.bleLockCustom) {
+            val v = ConfigStore.bleLockThreshold
+            if (v < 0) return minOf(v, enter - 1)
+        }
+        return enter - BridgeContract.BLE_EXIT_DELTA_DB
+    }
 
     /**
      * 这一帧要不要参与判定。
      *
-     * 顺序：总开关/未绑定 → 亮屏（恒判）→ 息屏开关 → 夜间开关。
+     * 顺序：总开关/未绑定 → 亮屏（恒判）→ 夜间开关。
+     *
+     * 【4.5.0 起息屏恒判】原先还有一个「息屏BLE解锁」开关（`bleScreenOff`），关着时息屏
+     * 一律不判。用户 2026-12-01 拍板去掉它、默认开——理由：这个开关只影响"要不要判"，
+     * 不影响扫描频率（系统本来就在扫），关掉并不省电，却让"息屏走到车边不解锁"变成一个
+     * 很难自诊断的故障。现在息屏侧唯一的开关是「夜间可用」。
+     *
      * 夜间判定用「22:00–06:00」，与系统 `isAllowScan` 的口径一致（`docs/43` §3）。
      */
     fun shouldJudge(screenOn: Boolean): Boolean {
         if (!armed()) return false
         if (screenOn) return true
-        if (!ConfigStore.bleScreenOff) return false
         if (isNight() && !ConfigStore.bleNight) return false
         return true
     }
 
-    /**
-     * 解锁判定粒度：1 = 单帧，2 = 双帧。**与屏幕状态无关**（3.5.0 起）。
-     *
-     * 【为什么不再按屏幕切换】此前是"息屏单帧 / 亮屏双帧"的隐式规则（3.4.8 拆分出来的），
-     * 但它本质上是「快 vs 稳」的取舍，跟屏幕亮不亮没有因果关系 —— 用户 2026-11-27
-     * 要求把它提成一个独立选项，自己在设置页选。
-     */
-    fun frameMode(): Int {
-        if (!armed()) return BridgeContract.DEF_BLE_FRAME_MODE
-        return if (ConfigStore.bleFrameMode == 2) 2 else 1
-    }
-
-    /** 单帧即命中（= 帧粒度为 1）。 */
-    fun singleFrame(): Boolean = frameMode() == 1
+    // 4.8.0：删除 `frameMode()` / `singleFrame()` —— 判定恒为单帧，不再有粒度这一维。
 
     /**
      * 「优化解锁体验」是否生效：把扫描参数锁在 66/660（10% 占空比）。

@@ -14,6 +14,16 @@ data class StatusFrame(
     val requestSerial: String?, // 掩码后落日志
     val doorLockFL: Int? = null, // 左前门锁 2=已锁（rt-result-1 实测；诊断显示用）
     val vehicleState: Int? = null, // 车辆状态（rt-result-1 实测字段名）
+    /**
+     * 车速（km/h），4.6.0 起用于"静止才下发指令"的闸门。
+     *
+     * 来源：rt-result 105 字段里的顶层 `speed`（`E-V3-完整链路.md:169/219` 实测，
+     * 静止时为 0；车控 App `CarStateGate` 也用这个字段 + 2 km/h 阈值）。
+     * `null` = 这一帧没有该字段（如 `getStatusNow` 的 66 字段座舱帧）。
+     *
+     * ⚠️ 它是**快变量**：判定时必须连同时刻一起看数据龄（见 `BleStatusCache`）。
+     */
+    val speedKmh: Double? = null,
 )
 
 /** 凭据快照（`15` §6.1；宿主内解密后的形态，永不出宿主进程）。 */

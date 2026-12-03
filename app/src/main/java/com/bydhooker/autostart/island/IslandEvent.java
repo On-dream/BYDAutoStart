@@ -57,6 +57,26 @@ public final class IslandEvent {
      */
     public static final String TYPE_UNLOCKED_WARN = "UNLOCKED_WARN";
 
+    // ---- 离车落锁（4.9.0，docs/53）----
+    //
+    // 岛三段 + 一条非岛通知，与解锁那组同构（UNLOCK_SEND / UNLOCK_OK / UNLOCK_FAIL + WARN）。
+    // 判据全部来自落锁后的车况复核（`BleLocalExec.verifyLockOutcome`），
+    // **不看云端 code==0** —— 受理≠执行是项目铁律（docs/45 §3 / docs/50 §5ter）。
+
+    /** 岛 S1：通过车速闸门、即将下发上锁（mode 决定文案是"落锁"还是"落锁下电"）。 */
+    public static final String TYPE_LOCK_SEND = "LOCK_SEND";
+    /** 岛 S2：复核确认已锁（且请求了下电时，下电也确认了）。 */
+    public static final String TYPE_LOCK_OK = "LOCK_OK";
+    /** 岛 S3：锁车失败 / 下电失败 / 两者都失败 / 下电未执行（看 {@link #K_FAIL_KIND}）。 */
+    public static final String TYPE_LOCK_FAIL = "LOCK_FAIL";
+    /**
+     * 【非岛事件】落锁结果留存通知。成功也发（"已锁车"），失败发对应的失败文案。
+     *
+     * 与其它 TYPE_* 的区别同 [TYPE_UNLOCKED_WARN]：不进岛管线、不碰岛计时器，
+     * SystemUI 侧用独立 channel / 独立 id 发普通通知，能留存到用户手动清除。
+     */
+    public static final String TYPE_LOCK_REPORT = "LOCK_REPORT";
+
     public static final String K_TYPE = "type";
     public static final String K_TS = "ts";
     public static final String K_DEADLINE = "deadline";
@@ -65,6 +85,27 @@ public final class IslandEvent {
     public static final String K_SEQ = "seq";
     public static final String K_ELAPSED = "elapsed";
     public static final String K_WINDOW = "windowSeconds";
+    /**
+     * 落锁模式：`"lock"` = 只落锁，`"lockpower"` = 落锁 + 下电（= 用户开了「落锁下电」
+     * 且本次真的下发了 CLOSEAIR）。
+     */
+    public static final String K_LOCK_MODE = "lockMode";
+    /** 失败种类，仅 LOCK_FAIL / LOCK_REPORT 携带，取值见下方 `FK_*`。 */
+    public static final String K_FAIL_KIND = "failKind";
+
+    public static final String LM_LOCK = "lock";
+    public static final String LM_LOCK_POWER = "lockpower";
+
+    /** 锁车失败，且本次没请求下电（只锁模式）。 */
+    public static final String FK_LOCK = "lock";
+    /** 锁车失败 + 请求了下电但下电也没确认。 */
+    public static final String FK_BOTH = "both";
+    /** 锁车失败，但下电居然生效了（门没锁上、空调关了导致下电）。文案要如实说。 */
+    public static final String FK_LOCK_POWER_OK = "lock_power_ok";
+    /** 锁成功，下电未确认（CLOSEAIR 的延迟超出复核窗口）。 */
+    public static final String FK_POWER = "power";
+    /** 锁成功，但被车速闸门判为"速度未知"⇒ 下电根本没下发（用户开了却以为会下电）。 */
+    public static final String FK_POWER_SKIPPED = "power_skipped";
 
     private IslandEvent() {
     }
@@ -76,6 +117,18 @@ public final class IslandEvent {
      */
     public static Bundle bundle(String type, long ts, long deadline, String source,
                                 long seq, long elapsed) {
+        return bundle(type, ts, deadline, source, seq, elapsed, null, null);
+    }
+
+    /**
+     * 带落锁字段的版本（4.9.0）。后两个参数只对 LOCK_* 事件有意义，其它事件传 null。
+     *
+     * 【向后兼容】老版本 SystemUI 侧代码只会读它认识的键，多出来的两个键被忽略；
+     * 反过来新 SystemUI 收到老蓝牙进程的事件时，{@code lockMode} 缺失按 `"lock"` 兜底，
+     * {@code failKind} 缺失按 `"both"` 兜底 —— 都不抛异常。
+     */
+    public static Bundle bundle(String type, long ts, long deadline, String source,
+                                long seq, long elapsed, String lockMode, String failKind) {
         Bundle b = new Bundle();
         b.putString(K_TYPE, type);
         b.putLong(K_TS, ts);
@@ -85,6 +138,12 @@ public final class IslandEvent {
         b.putLong(K_SEQ, seq);
         b.putLong(K_ELAPSED, elapsed);
         b.putInt(K_WINDOW, safeWindow());
+        if (lockMode != null) {
+            b.putString(K_LOCK_MODE, lockMode);
+        }
+        if (failKind != null) {
+            b.putString(K_FAIL_KIND, failKind);
+        }
         return b;
     }
 

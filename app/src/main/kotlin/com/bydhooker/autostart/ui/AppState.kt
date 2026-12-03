@@ -58,11 +58,16 @@ object SettingsState {
     var bleAutoPower: Boolean by mutableStateOf(false)
     /** 内部值 M1（开门上电）/ M2（解锁上电）；**独立于 APP 方案的 [mode]**。 */
     var blePowerMode: String by mutableStateOf("M1")
-    var bleScreenOff: Boolean by mutableStateOf(false)
-    /** 解锁判定粒度：1 = 单帧，2 = 双帧。**与屏幕状态无关**（3.5.0）。 */
-    var bleFrameMode: Int by mutableStateOf(com.bydhooker.autostart.bridge.BridgeContract.DEF_BLE_FRAME_MODE)
     /** 优化解锁体验：锁定扫描参数 66/660（10% 占空比）。与屏幕状态无关。 */
     var bleBoost: Boolean by mutableStateOf(false)
+    /** 离车落锁（4.3.0）：人离开后自动上锁。默认关。 */
+    var bleAutoLock: Boolean by mutableStateOf(com.bydhooker.autostart.bridge.BridgeContract.DEF_BLE_AUTO_LOCK)
+    /** 落锁下电（4.3.0；下发 CLOSEAIR，实车确认会下电）。依赖 [bleAutoLock]。 */
+    var bleAutoLockPowerOff: Boolean by mutableStateOf(com.bydhooker.autostart.bridge.BridgeContract.DEF_BLE_AUTO_LOCK_POWER_OFF)
+    /** 自定义落锁阈值（4.7.0）：关 = 解锁阈值 - 10 dB。 */
+    var bleLockCustom: Boolean by mutableStateOf(com.bydhooker.autostart.bridge.BridgeContract.DEF_BLE_LOCK_CUSTOM)
+    /** 落锁阈值绝对值（dBm，负数，0 = 未设置）。不得大于解锁阈值。 */
+    var bleLockThreshold: Int by mutableStateOf(0)
     var blePocket: Boolean by mutableStateOf(false)
     var bleNight: Boolean by mutableStateOf(false)
     var bleScreenThreshold: Int by mutableStateOf(com.bydhooker.autostart.bridge.BridgeContract.DEF_BLE_SCREEN_THRESHOLD)

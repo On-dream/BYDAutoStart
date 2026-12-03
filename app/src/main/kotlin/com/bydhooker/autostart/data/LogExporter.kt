@@ -122,7 +122,7 @@ object LogExporter {
             .append("⑤ **超级岛链路（SystemUI 进程的装配 / 事件收发，v3.3.2 起新增）；**")
             .append("⑥ **蓝牙扩展侧（com.xiaomi.bluetooth 的 events.log：BLE 判定 BLE_FRAME/BLE_HIT、")
             .append("息屏提档 BLE_BOOST、就地下发 BLE_SEND_OK，v3.4.0 起新增）。**")
-            .append("各单文件均不超过 512 KB，超出时更早的内容会被截断并留下标记行。\n")
+            .append("各单文件均不超过 256 KB，超出时更早的内容会被截断并留下标记行。\n")
         if (hostText == null) {
             sb.append("注意：本次**没有读到宿主端日志**，只有模块端部分（原因见下方分段）。\n")
         }

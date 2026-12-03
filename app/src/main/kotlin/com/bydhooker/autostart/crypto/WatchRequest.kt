@@ -320,6 +320,7 @@ object WatchRequest {
             requestSerial = json.optString("requestSerial", null),
             doorLockFL = data.optInt("leftFrontDoorLock", -1).takeIf { it >= 0 },
             vehicleState = data.optInt("vehicleState", -1).takeIf { it >= 0 },
+            speedKmh = parseSpeed(data),
         )
         // getStatusNow 66 字段无门/锁——vehicleRealTimeRequest/Result 两步补
         //（v3_verify_token.py main 实测：req {vin,energyType,version,tboxVersion} →
@@ -406,7 +407,19 @@ object WatchRequest {
             requestSerial = serial,
             doorLockFL = dd.optInt("leftFrontDoorLock", -1).takeIf { it >= 0 },
             vehicleState = dd.optInt("vehicleState", -1).takeIf { it >= 0 },
+            speedKmh = parseSpeed(dd),
         )
+    }
+
+    /**
+     * 解析车速（km/h）。`null` = 本帧没有这个字段（如 `getStatusNow` 的 66 字段座舱帧）。
+     *
+     * 负数一律当未知：服务端未上报时可能给 `-1` 之类的哨兵，若当成"≤2 静止"会误放行。
+     */
+    private fun parseSpeed(o: org.json.JSONObject): Double? {
+        if (o.isNull("speed")) return null
+        val v = o.optDouble("speed", Double.NaN)
+        return if (v.isNaN() || v < 0.0) null else v
     }
 
     /**

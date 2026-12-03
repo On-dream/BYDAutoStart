@@ -38,6 +38,14 @@ public final class IslandPayload {
     /** 仅解锁：UNLOCK_SEND 的 watchdog（解锁确认判据上限 8 s + 余量）。 */
     private static final int UNLOCK_WATCHDOG_SEC = 20;
 
+    /**
+     * 落锁（4.9.0）：LOCK_SEND 的 watchdog。
+     *
+     * 最坏路径 = 上锁 ~2 s + 间隔 1.5 s + 下电 ~2 s + 下电复核 12 s ≈ 18 s，取 25 s 兜底。
+     * 正常路径由 LOCK_OK / LOCK_FAIL 立即 cancel，这个值只在事件丢失时生效。
+     */
+    private static final int LOCK_WATCHDOG_SEC = 25;
+
     private IslandPayload() {
     }
 
@@ -50,6 +58,15 @@ public final class IslandPayload {
      */
     public static String build(String type, long ts, long deadline, long elapsed,
                                int windowSeconds) throws JSONException {
+        return build(type, ts, deadline, elapsed, windowSeconds, null, null);
+    }
+
+    /**
+     * 带落锁字段的版本（4.9.0，docs/53）：{@code lockMode} / {@code failKind} 只对 LOCK_* 有意义。
+     */
+    public static String build(String type, long ts, long deadline, long elapsed,
+                               int windowSeconds, String lockMode, String failKind)
+            throws JSONException {
         boolean s0 = IslandEvent.TYPE_OPEN.equals(type) || IslandEvent.TYPE_REFRESH.equals(type);
         boolean s1 = IslandEvent.TYPE_SEND.equals(type);
         boolean s2 = IslandEvent.TYPE_VERIFY_OK.equals(type);
@@ -57,6 +74,10 @@ public final class IslandPayload {
         boolean uOk = IslandEvent.TYPE_UNLOCK_OK.equals(type);
         boolean uPending = IslandEvent.TYPE_UNLOCK_PENDING.equals(type);
         boolean uFail = IslandEvent.TYPE_UNLOCK_FAIL.equals(type);
+        boolean lSend = IslandEvent.TYPE_LOCK_SEND.equals(type);
+        boolean lOk = IslandEvent.TYPE_LOCK_OK.equals(type);
+        boolean lFail = IslandEvent.TYPE_LOCK_FAIL.equals(type);
+        boolean lockPower = IslandEvent.LM_LOCK_POWER.equals(lockMode);
 
         String anim;
         boolean loop;
@@ -125,6 +146,35 @@ public final class IslandPayload {
             content = "指令未被受理";
             ticker = "解锁失败";
             right = "解锁失败";
+            islandTimeout = 15;
+        } else if (lSend) {
+            // 4.9.0 离车落锁：通过车速闸门、即将下发上锁
+            anim = ANIM_SENDING;
+            loop = true;
+            title = lockPower ? "正在落锁下电" : "正在落锁";
+            content = lockPower ? "上锁指令已下发，随后下电" : "上锁指令已下发";
+            ticker = title;
+            right = lockPower ? "落锁下电中" : "落锁中";
+            islandTimeout = LOCK_WATCHDOG_SEC;
+        } else if (lOk) {
+            // 判据 = 落锁后车况复核（doorLockFL==2；开了下电时还要 powerGear!=3），不看 code==0
+            anim = ANIM_OK;
+            loop = false;
+            title = lockPower ? "锁车下电成功" : "锁车成功";
+            content = title;
+            ticker = title;
+            right = title;
+            islandTimeout = 15;
+        } else if (lFail) {
+            // 失败种类决定文案（docs/53 §7）：锁车失败 / 下电失败 / 锁车下电失败 / 下电未执行
+            anim = ANIM_FAIL;
+            loop = false;
+            title = lockFailTitle(failKind);
+            content = lockFailContent(failKind);
+            ticker = title;
+            // 【右侧必须给具体种类，不能只写"失败"】胶囊右侧是用户第一眼看到的位置，
+            // 笼统的"失败"会让人分不清是锁没锁上还是电没下去（真机上就踩到过这个观感问题）。
+            right = title;
             islandTimeout = 15;
         } else if (s2) {
             anim = ANIM_OK;
@@ -209,6 +259,41 @@ public final class IslandPayload {
         JSONObject root = new JSONObject();
         root.put("param_v2", v2);
         return root.toString();
+    }
+
+    /**
+     * 落锁失败的标题（4.9.0，docs/53 §7）。**必须按种类分开** —— 用户要求"能区分是锁车失败
+     * 还是下电失败还是全都失败"，笼统写一句"锁车下电失败"会把"车其实锁上了、只是下电慢"
+     * 说成没锁上，比不说更糟。
+     */
+    public static String lockFailTitle(String failKind) {
+        if (IslandEvent.FK_POWER.equals(failKind)) {
+            return "下电失败";
+        }
+        if (IslandEvent.FK_POWER_SKIPPED.equals(failKind)) {
+            return "下电未执行";
+        }
+        if (IslandEvent.FK_BOTH.equals(failKind)) {
+            return "锁车下电失败";
+        }
+        // FK_LOCK / FK_LOCK_POWER_OK / 缺省
+        return "锁车失败";
+    }
+
+    private static String lockFailContent(String failKind) {
+        if (IslandEvent.FK_POWER.equals(failKind)) {
+            return "已上锁，下电未确认";
+        }
+        if (IslandEvent.FK_POWER_SKIPPED.equals(failKind)) {
+            return "已上锁，速度未知未下发下电";
+        }
+        if (IslandEvent.FK_LOCK_POWER_OK.equals(failKind)) {
+            return "上锁未确认，但下电已生效";
+        }
+        if (IslandEvent.FK_BOTH.equals(failKind)) {
+            return "上锁与下电均未确认";
+        }
+        return "上锁未确认";
     }
 
     /** type=2 + 系统动画名：SystemUI 的 getLottieRes() 会解析到 R$raw 的 Lottie JSON。 */
