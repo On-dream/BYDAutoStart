@@ -149,9 +149,9 @@ object BleHitDetector {
      * @param now    当前时刻（`System.currentTimeMillis`）
      * @param rssi   本帧信号强度
      * @param enter  当前生效的进入阈值（亮屏阈值 / 口袋阈值）
-     * @param judge  这一帧要不要参与"进入"判定。`false`（息屏且处于"夜间 + 未开夜间可用"）
-     *               时**只更新存活性与离开判定** —— 不能让"不判"变成"以为车走了"。
-     *               4.5.0 起息屏默认就判，`false` 只来自夜间这一刀。
+     * @param judge  这一帧要不要参与"进入"判定。`false`（"夜间 + 未开夜间可用"，
+     *               **与亮灭屏无关**）时**只更新存活性与离开判定** —— 不能让"不判"变成"以为车走了"。
+     *               5.0.9 之前 `false` 只对息屏生效、亮屏一律判，现已改为夜间一律不判。
      *               4.8.0 起判定恒为**单帧**，不再有 `singleFrame` 参数。
      */
     @Synchronized
@@ -220,7 +220,7 @@ object BleHitDetector {
 
         // ---- ③ 进入判定（4.8.0 起恒为单帧：一帧 ≥enter 即命中）----
         if (!judge) {
-            // 息屏不判进入（用户可能只是掏出手机）
+            // 夜间且未开「夜间可用」（5.0.9 起含亮屏）⇒ 不判进入，等白天/开开关
             return Verdict(false, state, reset, false)
         }
 

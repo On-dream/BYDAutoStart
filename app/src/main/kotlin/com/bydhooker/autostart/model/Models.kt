@@ -24,6 +24,17 @@ data class StatusFrame(
      * ⚠️ 它是**快变量**：判定时必须连同时刻一起看数据龄（见 `BleStatusCache`）。
      */
     val speedKmh: Double? = null,
+    /**
+     * 车机连接态（rtResult 顶层 `connectState`）：**-1 = TBOX 离线**。
+     *
+     * 离线时云端那份 `leftFrontDoor/doorLock` 是**最后一次上报的冻结快照**，不是现状。
+     * 第三方 3.26.95 的工单就是栽在这上面（connectState 连续 -1，云端仍报"2 扇开着"，
+     * 把自己锁车拦了 30 s × 15 轮）。我们靠帧龄已经能挡住绝大部分，这个字段用来**如实说明**
+     * 日志里的"老帧"到底是车沉默还是自己取帧有问题。`null` = 该车型/该报文没上报。
+     */
+    val connectState: Int? = null,
+    /** 在线态（`onlineStatus` 1=在线/-1=未在线；`onlineState` 1=在线/2=离线）。仅日志与诊断用。 */
+    val onlineState: Int? = null,
 )
 
 /** 凭据快照（`15` §6.1；宿主内解密后的形态，永不出宿主进程）。 */

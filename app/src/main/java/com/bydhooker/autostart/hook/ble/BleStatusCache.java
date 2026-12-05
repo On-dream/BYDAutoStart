@@ -80,7 +80,8 @@ public final class BleStatusCache {
      *
      * 4.6.1 起帧龄一律按它算（用户 2026-12-01 拍板）：车况是否可用是"车端采样的新旧"，
      * 本机把帧存下来的时刻并不能说明数据本身有多旧（两次查询之间缓存可能一直被复用）。
-     * `WatchRequest` 在响应缺 `time` 时会回落到本机时刻，所以这里不会有 0 的合法值。
+     * ⚠️ 2026-12-05 起 `WatchRequest` 在响应缺 `time` 时**置 0**（不再回落本机时刻），
+     * 所以 0 是可能出现的 —— 它代表"没有时间锚点"，[#verdictOf] 直接判未知，绝不当新鲜。
      */
     private static volatile long sTimeSec = 0L;
 
@@ -154,12 +155,20 @@ public final class BleStatusCache {
                 return SPEED_UNKNOWN;
             }
             StatusFrame f = WatchRequest.INSTANCE.fetchFreshStatus(
-                    cred, BridgeContract.M2_STATUS_MAX_AGE_SEC, 200L, 3, BUDGET_MS);
+                    cred, 2, 800L, BUDGET_MS);
             if (f == null) {
                 EventLog.INSTANCE.info("BLE_SPEED_CHECK", why + "：车况查询无结果 → 未知");
                 return SPEED_UNKNOWN;
             }
             long nowSec = System.currentTimeMillis() / 1000;
+            // 【2026-12-05】time=0（服务端没给时间戳）的帧是"没有时间锚点的数据"，
+            // 以前会算出 now-0 ≈ 17 亿秒，日志里写成 serverAge=1796437023s，
+            // 还会把 sTimeSec 写成 0 毒化整份缓存。这里直接不采信、不写缓存。
+            if (f.getTimeSec() <= 0L) {
+                EventLog.INSTANCE.info("BLE_SPEED_CHECK",
+                        why + "：车况无时间戳（time=0，车机未上报）→ 未知，不写缓存");
+                return SPEED_UNKNOWN;
+            }
             long serverAge = nowSec - f.getTimeSec();
             Integer pg = f.getPowerGear();
             Double sp = f.getSpeedKmh();

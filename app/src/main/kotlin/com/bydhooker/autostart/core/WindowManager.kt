@@ -76,19 +76,98 @@ object TriggerSource {
  *
  * 内存态（B4 纯内存，进程被杀即清零；不落盘）：
  * windowStartTs / windowDeadlineTs / alreadySent / lastLf / staleStreak /
- * awakeCalledThisWindow。**刷新窗口只更新 deadline，其余不变**（防绕过 G-7）。
+ * awakeCountThisWindow / framesThisWindow。**刷新窗口只更新 deadline，其余不变**（防绕过 G-7）。
  */
 object WindowManager {
 
     @Volatile private var windowDeadlineTs = 0L
+    /** 本窗开始时刻（唤醒节奏以此为起点，避免「开窗第一帧就唤醒」）。 */
+    @Volatile var windowStartTs = 0L
+        private set
     @Volatile var alreadySent = false
         private set
     @Volatile var lastLf: Int? = null
         private set
     @Volatile var staleStreak = 0
         private set
-    @Volatile var awakeCalledThisWindow = false
+    /** 本窗已发出几次唤醒（上限 [BridgeContract.AWAKE_MAX_PER_WINDOW]）。 */
+    @Volatile var awakeCountThisWindow = 0
         private set
+    /** 本窗累计：收到几帧、其中门值可用几帧、门值超龄几帧（关窗时一行汇总）。 */
+    @Volatile var framesThisWindow = 0
+        private set
+    @Volatile var freshDoorFrames = 0
+        private set
+    @Volatile var staleDoorFrames = 0
+        private set
+
+    // ---- 帧内容指纹（2026-12-05 11:13 排查用，只影响日志）----
+    //
+    // 【要回答的问题】11:13 那窗 60 s 拿到 19 帧新鲜门值，全是 `门=0`，人却站在车边
+    //   （rssi -47）。到底是「门确实没开」还是「云端在发一份冻结快照，只是 time 和锁位
+    //   跟着走」？光看单帧的数字分不出来。
+    //
+    // 【判据】同一个窗口内：
+    //   · 不同 `time` 数 ≫ 内容变体数，且最长连续同内容很长 ⇒ 时间在走、内容不动
+    //     ⇒ 云端给的是冻结快照，`leftFrontDoor` 不可信（第三方 3.20.38 同一口径）。
+    //   · 内容变体数与时间数同量级 ⇒ 每帧都是真新数据，`门=0` 就是「门真的没开」。
+    // 指纹只取参与判定的字段，避免 105 字段里无关项（电量小数、里程）造成假变体。
+    private val seenTimes = HashSet<Long>()
+    private val seenFps = HashSet<String>()
+    private var lastFp: String? = null
+    private var fpStreak = 0
+    private var fpMaxStreak = 0
+    // 快照时间线（按到达顺序，最多留 64 条）+ 相邻两份快照之间的最大空档。
+    // 用途：门开只持续几秒~十几秒，若落在「两份快照之间」必然漏；这一行能直接量出盲区多大。
+    private val snapTimes = ArrayList<Long>()
+    private var snapMaxGapMs = 0L
+
+    /** 记一帧的内容指纹（只在时间戳可信的帧上调用）。 */
+    fun observeFrame(timeSec: Long, fp: String) {
+        if (seenTimes.add(timeSec)) {
+            val prev = snapTimes.lastOrNull()
+            if (prev != null) {
+                val gap = (timeSec - prev) * 1000L
+                if (gap > snapMaxGapMs) snapMaxGapMs = gap
+            }
+            if (snapTimes.size < 64) snapTimes.add(timeSec)
+        }
+        seenFps.add(fp)
+        if (fp == lastFp) {
+            fpStreak++
+            if (fpStreak > fpMaxStreak) fpMaxStreak = fpStreak
+        } else {
+            fpStreak = 0
+            lastFp = fp
+        }
+    }
+
+    /** 当前连续同内容帧数（STATUS 行用）。 */
+    val fpRepeatNow: Int get() = fpStreak
+
+    private fun resetFp() {
+        seenTimes.clear()
+        seenFps.clear()
+        lastFp = null
+        fpStreak = 0
+        fpMaxStreak = 0
+        snapTimes.clear()
+        snapMaxGapMs = 0L
+    }
+
+    /**
+     * 最近一次「拿到新鲜门值」的时刻（窗口级，跨 tick 累计）。
+     *
+     * 【为什么要它（2026-12-05 A 的配套）】取帧改成「一次触发 + 同 serial 轮询」后，
+     * 云端会先回几秒 `code=29 暂无车况数据`（车机还没推上来）。这段时间**不能算陈旧**，
+     * 否则旧的「连续 5 次陈旧就关窗」会在 5~6 s 把 60 s 窗口提前关掉 —— 那正是
+     * 12-05 09:38「上电未确认」的直接成因。
+     *
+     * 不能用"距本次触发多久"代替：会话每 10 s 重新触发一次，宽限会被无限刷新，
+     * 陈旧计数永远启动不了。所以这里记的是**窗口内最后一次真正新鲜的时刻**。
+     */
+    @Volatile private var lastFreshAt = System.currentTimeMillis()
+    val lastFreshAtMs: Long get() = lastFreshAt
 
     /**
      * 本窗触发来源（`app` / `nfc` / `triple`）。
@@ -117,7 +196,7 @@ object WindowManager {
         val now = event.ts
         if (isWindowOpen(now)) {
             // Q4 裁定：同窗重复解锁 → 刷新截止时间；**不是新窗口**——
-            // alreadySent / lastLf / staleStreak / awakeCalled 不重置
+            // alreadySent / lastLf / staleStreak / awakeCount 不重置
             windowDeadlineTs = now + ConfigStore.windowSeconds * 1000L
             EventLog.info(
                 "WINDOW_REFRESH",
@@ -134,10 +213,17 @@ object WindowManager {
         }
         // 新窗口
         windowDeadlineTs = now + ConfigStore.windowSeconds * 1000L
+        windowStartTs = now
         alreadySent = false
         lastLf = null
         staleStreak = 0
-        awakeCalledThisWindow = false
+        awakeCountThisWindow = 0
+        framesThisWindow = 0
+        freshDoorFrames = 0
+        staleDoorFrames = 0
+        resetFp()
+        // 宽限期从开窗起算：刚开窗的前 10 s 拿到「暂无数据」不算陈旧（见 lastFreshAt 注释）
+        lastFreshAt = now
         windowSource = event.source
         lastLockFl = null
         lastLockTs = 0L
@@ -163,7 +249,11 @@ object WindowManager {
         (windowDeadlineTs - now).coerceAtLeast(0L)
 
     /**
-     * 窗口关闭（超时/复核结束/数据陈旧）：状态清零 + 释放窗口期线程池（零常驻）。
+     * 窗口关闭（超时/复核结束）：状态清零 + 释放窗口期线程池（零常驻）。
+     *
+     * 【2026-12-05 10:15 起不再有「数据持续陈旧」这一种】陈旧只影响"门值能不能用"，
+     * 不能替用户决定"这窗结束了"—— 两次实车都是窗口刚开 12 s 就被陈旧关掉，
+     * 而人其实正站在车边、门马上就要拉开。
      *
      * 架构 C 第三期：原 `WindowWakeLock.release` / `HostWindowKeeper.close` 已随
      * 整套 B 架构保活删除。窗口现在只靠进程内定时器跑，执行者本身就在触发现场。
@@ -178,11 +268,33 @@ object WindowManager {
         val lockTs = lastLockTs
         // UNLOCK_NO_EFFECT 的误报抑制依据（见 sawUnlockedInWindow 注释）
         val sawUnlocked = sawUnlockedInWindow
+        // 关窗汇总（2026-12-05）：只在这一刻读一次，随后清零
+        val frames = framesThisWindow
+        val freshN = freshDoorFrames
+        val staleN = staleDoorFrames
+        val silentMs = (System.currentTimeMillis() - lastFreshAt).coerceAtLeast(0L)
+        // 内容指纹（须在 resetFp 之前读）
+        val timeVariants = seenTimes.size
+        val contentVariants = seenFps.size
+        val maxRepeat = fpMaxStreak
+        val maxGapMs = snapMaxGapMs
+        // 末 12 份快照的时间点（HH:mm:ss）：直观看出"多久才来一份新快照"
+        val timeline = if (snapTimes.size <= 12) snapTimes
+        else snapTimes.subList(snapTimes.size - 12, snapTimes.size)
+        val tl = timeline.joinToString(" ") {
+            java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US)
+                .format(java.util.Date(it * 1000L))
+        }
         windowDeadlineTs = 0L
+        windowStartTs = 0L
         alreadySent = false
         lastLf = null
         staleStreak = 0
-        awakeCalledThisWindow = false
+        awakeCountThisWindow = 0
+        framesThisWindow = 0
+        freshDoorFrames = 0
+        staleDoorFrames = 0
+        resetFp()
         windowSource = ""
         lastLockFl = null
         lastLockTs = 0L
@@ -191,6 +303,31 @@ object WindowManager {
         // 15 §3.4：线程池只在窗口期存在。用优雅关池（不打断在途复核）
         NetExecutor.shutdown()
         EventLog.info("WINDOW_CLOSE", reason)
+        // 取帧质量汇总：一眼分清「车没上报」「取帧有问题」「门确实没开」
+        // （2026-12-05 10:15：窗口 12 s 就被判"数据持续陈旧"关掉，日志里没有任何
+        //  一帧可用门值 —— 事后只能靠逐行数日志，太费劲）
+        if (frames > 0) {
+            EventLog.info(
+                "WINDOW_STATS",
+                // 「次数」不是「份数」：TTL=2 s 后每个串号会被 tick 读到两次（第二次是
+                // 1.5 s 节流内的同快照回放），所以后面才要单列「不同时间戳/内容变体」。
+                "本窗共读 $frames 次（含同快照回放）：门值可用 $freshN 次、超龄 $staleN 次；" +
+                    "最后一次可用门值 ${silentMs / 1000}s 前；" +
+                    "不同时间戳 $timeVariants 个、内容变体 $contentVariants 种、" +
+                    "最长连续同内容 $maxRepeat 帧；快照最大空档 ${maxGapMs / 1000}s" +
+                    // 一眼可读的结论：时间在走但内容不动 ⇒ 云端发的是冻结快照
+                    if (timeVariants >= 5 && contentVariants <= 2)
+                        "｜⚠时间在走、内容不动 = 云端冻结快照，门值不可信"
+                    else "",
+            )
+            // 快照时间线：门开只持续几秒，落在两份快照之间就必然漏（2026-12-05 11:13 实测
+            // 58 s 只有 6 份快照、空档最大 20 s —— 加密轮询没用，同一份快照会被看 8 遍）
+            if (timeVariants >= 2) {
+                EventLog.info("WINDOW_SNAPS", "快照时间点（末 12 份）：$tl")
+            }
+        } else {
+            EventLog.info("WINDOW_STATS", "本窗一帧车况都没取到（取帧侧问题或车端全程沉默）")
+        }
         // 2026-11-25 实车：BLE 触发的那次解锁「云端受理但车端没执行」，
         // 窗口 10 s 内当然等不到开门，日志里只有一句 GATE_SKIP「门未开」，
         // 从现象看不出根因（会误以为是门没开）。这里把"车还锁着"单独说出来。
@@ -264,7 +401,7 @@ object WindowManager {
     }
 
     fun markAwakeCalled() {
-        awakeCalledThisWindow = true
+        awakeCountThisWindow++
     }
 
     fun onLfObserved(lf: Int) {
@@ -288,10 +425,18 @@ object WindowManager {
 
     fun onStaleFrame() {
         staleStreak++
+        staleDoorFrames++
     }
 
     fun onFreshFrame() {
         staleStreak = 0
+        lastFreshAt = System.currentTimeMillis()
+        freshDoorFrames++
+    }
+
+    /** 每收到一帧有效时间戳的车况就计一次（关窗汇总用）。 */
+    fun onFrameSeen() {
+        framesThisWindow++
     }
 }
 

@@ -1,6 +1,7 @@
 package com.bydhooker.autostart.core
 
 import com.bydhooker.autostart.bridge.ConfigStore
+import com.bydhooker.autostart.model.FetchOutcome
 import com.bydhooker.autostart.model.UnlockEvent
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledExecutorService
@@ -125,10 +126,27 @@ object NfcM2Runner {
             // M2 窗口只有 15 s，而单帧最坏 3 次 HTTP（旧实现 connect5+read8 ⇒ 39 s）——
             // 不设预算的话，「网络稍慢」会表现成「15 秒内没看到门锁变化」，与判据失败无法区分。
             val budget = minOf((deadline - System.currentTimeMillis()).coerceAtLeast(0L), 6_000L)
-            val frame = StatusPoller.source?.fetch(cred, budget) ?: run {
-                // 单次失败不重试（G-9 精神），下一 tick 再来
-                EventLog.warn("NET_TIMEOUT", "网络超时，本帧不参与判定")
-                return
+            // 2026-12-05：改用 poll()，把「云端暂无数据」和「网络失败」分开记 ——
+            // 15 s 窗口本来就短，日志里全是"网络超时"会让人以为网络有问题。
+            val frame = when (val o = StatusPoller.source?.poll(cred, budget)) {
+                is FetchOutcome.Frame -> o.frame
+                is FetchOutcome.NoData -> {
+                    EventLog.debug(
+                        "NFC_M2_STATUS",
+                        "暂无车况数据（code=${o.code.ifEmpty { "-" }}），本帧不参与判定",
+                    )
+                    return
+                }
+                is FetchOutcome.Rejected -> {
+                    EventLog.warn("NFC_M2_STATUS", "云端拒绝车况请求（code=${o.code}），本帧不参与判定")
+                    return
+                }
+                is FetchOutcome.Failed -> {
+                    // 单次失败不重试（G-9 精神），下一 tick 再来
+                    EventLog.warn("NET_TIMEOUT", "取车况失败（${o.stage}），本帧不参与判定")
+                    return
+                }
+                null -> return
             }
             val lock = frame.doorLockFL ?: return
             EventLog.debug(

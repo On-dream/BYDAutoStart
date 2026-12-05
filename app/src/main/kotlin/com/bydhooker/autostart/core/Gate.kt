@@ -14,7 +14,9 @@ object Gate {
     data class Verdict(val hit: Boolean, val rule: String, val reason: String)
 
     /**
-     * @param frame        当前车况帧（新鲜度已由 StatusPoller 校验；陈旧帧不会到达）
+     * @param frame        当前车况帧。**字段级降级已由 StatusPoller 做完**（超龄字段已置 null，
+     *                     见 `BridgeContract` 的字段级帧龄表）；本函数**不做任何帧龄判断**，
+     *                     只按"有值/未知"三态判定。
      * @param lastLf       窗口内上一次观察到的主驾门值（null = 窗口首帧）
      * @param alreadySent  本窗已下发标记（G-7）
      * @param doorOpenValue 门开取值（固定 1，`15` §6.2；不做一键校准 N-7）

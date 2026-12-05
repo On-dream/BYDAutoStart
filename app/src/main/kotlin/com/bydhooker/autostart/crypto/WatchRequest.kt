@@ -2,9 +2,11 @@ package com.bydhooker.autostart.crypto
 
 import com.bydhooker.autostart.bridge.BridgeContract
 import com.bydhooker.autostart.core.StatusPoller
+import com.bydhooker.autostart.core.StatusDump
 import com.bydhooker.autostart.core.Whitebox
 import com.bydhooker.autostart.core.EventLog
 import com.bydhooker.autostart.model.Credential
+import com.bydhooker.autostart.model.FetchOutcome
 import com.bydhooker.autostart.model.StatusFrame
 import org.json.JSONObject
 import java.io.BufferedReader
@@ -54,12 +56,23 @@ object WatchRequest {
             if (cred == null) return null
             return fetchFreshStatus(
                 cred,
-                com.bydhooker.autostart.bridge.ConfigStore.dataAgeLimitSec,
-                pollMs = 150L,
                 maxTries = 2,
+                retryGapMs = 800L,
                 budgetMs = budgetMs,
             )
         }
+
+        /** M1 窗口用：拿结论而不是裸帧，才能把「云端暂无数据」和「网络超时」分开记日志。 */
+        override fun poll(cred: Credential?, budgetMs: Long): FetchOutcome {
+            if (cred == null) return FetchOutcome.Failed("noCred")
+            return pollStatus(cred, budgetMs = budgetMs, maxTries = 2, retryGapMs = 800L)
+        }
+
+        /** 接通 G-4/A7 的唤醒（此前 StatusPoller 里那条 `AWAKE` 是假的，从未真正发请求）。 */
+        override fun awake(cred: Credential?): Boolean = WatchRequest.awake(cred)
+
+        /** 关窗清会话：下一个窗口必须从新触发开始。 */
+        override fun reset() = resetRtSession()
     }
 
     fun initStatusSource() {
@@ -313,8 +326,9 @@ object WatchRequest {
             }
         }
         val base = StatusFrame(
-            timeSec = (data.opt("time") as? Number)?.toLong()
-                ?: (data.optLong("time", System.currentTimeMillis() / 1000)),
+            // 缺失 ⇒ 0（不回落当前秒）：与 `rtResult` 同一条口径，见该方法内的长注释。
+            // 业务错误信封在这里同样是全字段 null，会落到下面「补 rt 两步」的分支。
+            timeSec = (data.opt("time") as? Number)?.toLong() ?: 0L,
             leftFrontDoor = data.optInt("leftFrontDoor", -1).takeIf { it >= 0 },
             powerGear = data.optInt("powerGear", -1).takeIf { it >= 0 },
             requestSerial = json.optString("requestSerial", null),
@@ -326,18 +340,22 @@ object WatchRequest {
         //（v3_verify_token.py main 实测：req {vin,energyType,version,tboxVersion} →
         //  serial → 2s → result → 105 字段平铺）
         if (base.leftFrontDoor == null) {
-            try {
-                Thread.sleep(500)
-                val serial = rtRequest(cred) ?: return base
-                Thread.sleep(2000)
-                return rtResult(cred, serial) ?: base
-            } catch (_: Throwable) {
-            }
+            // 2026-12-05：改走取帧会话（触发 + 同 serial 轮询）。手动读取先**清会话**，
+            // 保证这次是"新触发"——用户点一下就应该让车重新报一次，而不是复用 10 s 内的旧号。
+            resetRtSession()
+            val o = pollStatus(cred, maxTries = 3, retryGapMs = 1_200L, force = true)
+            if (o is FetchOutcome.Frame) return o.frame
         }
         return base
     }
 
-    /** vehicleRealTimeRequest → requestSerial（v3_verify_token.py:99 内层实测）。 */
+    /**
+     * vehicleRealTimeRequest → requestSerial（v3_verify_token.py:99 内层实测）。
+     *
+     * 每个失败出口都调 [StatusDump.record]：该函数自己判「是否在模块 App 的手动抓取窗口内」，
+     * 被注入的进程（蓝牙 / 宿主 / tsmclient）调用时立即返回，不落盘、不探测目录。
+     * 原实现这些出口全是 `?: return null` —— 一行日志都没有，这正是 `docs/56` 排查时的盲区。
+     */
     private fun rtRequest(cred: Credential): String? {
         val (inner, _, _) = buildInnerRaw(
             listOf(
@@ -347,13 +365,34 @@ object WatchRequest {
                 "tboxVersion" to (cred.tboxVersion ?: "3"),
             ),
             cred,
-        ) ?: return null
+        ) ?: run {
+            StatusDump.record("rtRequest-build", PATH_RT_REQ, 0, null, null, "-",
+                "内层报文构造失败（buildInnerRaw 返回 null）")
+            return null
+        }
         val st = System.currentTimeMillis().toString()
-        val payload = wrapAndEncrypt(inner, st) ?: return null
+        val payload = wrapAndEncrypt(inner, st) ?: run {
+            StatusDump.record("rtRequest-wrap", PATH_RT_REQ, 0, null, null, "-",
+                "外层加密/包装失败（wrapAndEncrypt 返回 null，看同刻 WHITEBOX_FAIL）")
+            return null
+        }
         val reqBody = InnerCipher.watchPyValue(listOf("request" to payload))
-        val (code, body) = post(PATH_RT_REQ, reqBody) ?: return null
-        if (code !in 200..299) return null
-        val json = decryptResponse(body) ?: return null
+        val res = post(PATH_RT_REQ, reqBody) ?: run {
+            StatusDump.record("rtRequest-net", PATH_RT_REQ, 0, null, null, "-",
+                "post 返回 null：网络异常/超时（看同刻 NET_TIMEOUT）")
+            return null
+        }
+        val (code, body) = res
+        if (code !in 200..299) {
+            StatusDump.record("rtRequest-http", PATH_RT_REQ, code, body, null, "-",
+                "HTTP 非 2xx")
+            return null
+        }
+        val json = decryptResponse(body) ?: run {
+            StatusDump.record("rtRequest-decrypt", PATH_RT_REQ, code, body, null, "-",
+                "响应解密失败（外层 so / 表）")
+            return null
+        }
         var d: JSONObject = json
         val rd = json.optString("respondData", "")
         if (rd.isNotEmpty()) {
@@ -365,12 +404,25 @@ object WatchRequest {
             }
         }
         val s1 = d.optString("requestSerial", "")
-        if (s1.isNotEmpty()) return s1
-        return d.optJSONObject("data")?.optString("requestSerial", "")?.ifEmpty { null }
+        if (s1.isNotEmpty()) {
+            StatusDump.record("rtRequest-ok", PATH_RT_REQ, code, body, d,
+                "requestSerial 有值（len=${s1.length}）", "取到 serial，继续 rtResult")
+            return s1
+        }
+        val s2 = d.optJSONObject("data")?.optString("requestSerial", "")?.ifEmpty { null }
+        StatusDump.record("rtRequest-noSerial", PATH_RT_REQ, code, body, d,
+            "requestSerial=${if (s2 == null) "null" else "len=${s2.length}"}",
+            "响应里没有 requestSerial（服务端拒绝/受理失败）")
+        return s2
     }
 
-    /** vehicleRealTimeResult → 105 字段平铺 StatusFrame（v3_verify_token.py:105 内层实测）。 */
-    private fun rtResult(cred: Credential, serial: String): StatusFrame? {
+    /**
+     * vehicleRealTimeResult → 105 字段平铺 StatusFrame（v3_verify_token.py:105 内层实测）。
+     *
+     * **成功也 dump**（仅模块 App 手动抓取窗口内）：要判定「服务端给的 `data` 里到底有没有
+     * `leftFrontDoor`」，只能看成功响应体 —— 这正是 `docs/56` 里 152 次全 null 无法定性的原因。
+     */
+    private fun rtResult(cred: Credential, serial: String): FetchOutcome {
         val (inner, _, _) = buildInnerRaw(
             listOf(
                 "vin" to cred.vin,
@@ -381,13 +433,34 @@ object WatchRequest {
                 "support" to "",
             ),
             cred,
-        ) ?: return null
+        ) ?: run {
+            StatusDump.record("rtResult-build", PATH_RT_RES, 0, null, null, "-",
+                "内层报文构造失败（buildInnerRaw 返回 null）")
+            return FetchOutcome.Failed("build")
+        }
         val st = System.currentTimeMillis().toString()
-        val payload = wrapAndEncrypt(inner, st) ?: return null
+        val payload = wrapAndEncrypt(inner, st) ?: run {
+            StatusDump.record("rtResult-wrap", PATH_RT_RES, 0, null, null, "-",
+                "外层加密/包装失败（wrapAndEncrypt 返回 null）")
+            return FetchOutcome.Failed("wrap")
+        }
         val reqBody = InnerCipher.watchPyValue(listOf("request" to payload))
-        val (code, body) = post(PATH_RT_RES, reqBody) ?: return null
-        if (code !in 200..299) return null
-        val json = decryptResponse(body) ?: return null
+        val res = post(PATH_RT_RES, reqBody) ?: run {
+            StatusDump.record("rtResult-net", PATH_RT_RES, 0, null, null, "serial=$serial",
+                "post 返回 null：网络异常/超时")
+            return FetchOutcome.Failed("net")
+        }
+        val (code, body) = res
+        if (code !in 200..299) {
+            StatusDump.record("rtResult-http", PATH_RT_RES, code, body, null, "serial=$serial",
+                "HTTP 非 2xx")
+            return FetchOutcome.Failed("http")
+        }
+        val json = decryptResponse(body) ?: run {
+            StatusDump.record("rtResult-decrypt", PATH_RT_RES, code, body, null, "serial=$serial",
+                "响应解密失败（外层 so / 表）")
+            return FetchOutcome.Failed("decrypt")
+        }
         var d: JSONObject = json
         val rd = json.optString("respondData", "")
         if (rd.isNotEmpty()) {
@@ -399,16 +472,116 @@ object WatchRequest {
             }
         }
         val dd = d.optJSONObject("data") ?: d
-        return StatusFrame(
-            timeSec = (dd.opt("time") as? Number)?.toLong()
-                ?: (dd.optLong("time", System.currentTimeMillis() / 1000)),
+        // ★ 2026-12-05（docs/56 §7）：服务端「无数据」时返回的是**业务错误信封** ——
+        //   `{identifier, respondData, code:"29", sign, message:"暂无车况数据"}`，
+        //   顶层没有任何车况字段、也没有 `data` 包装。
+        //   旧实现把它当数据帧解析：全字段 null + `time` 回落当前秒 ⇒ `age=0`
+        //   ⇒ 被取帧层判成「最新鲜」往下传。12-04 那 152 次全 null 就是这么来的。
+        //   现在直接判为「本轮无数据」，返回 null 交给调用方（重试/放弃/报未知）。
+        val bizCode = dd.optString("code", "")
+        if (bizCode.isNotEmpty() && bizCode != "0") {
+            val msg = dd.optString("message", "")
+            StatusDump.record("rtResult-bizcode", PATH_RT_RES, code, body, dd,
+                "code=$bizCode message=$msg serial=$serial",
+                "服务端返回业务错误信封（无车况字段），不造帧")
+            // ★ 2026-12-05（B-④）：224 = 请求被云端拒绝（网络繁忙/频次），2 同理。
+            //   官方源码注释：这两个码继续轮询零意义，**必须如实上抛**。
+            //   旧实现把它们混进"普通失败"，日志里只看到"暂无数据"，无从排查。
+            if (bizCode == "224" || bizCode == "2") {
+                EventLog.warn("STATUS", "云端拒绝本次车况请求：code=$bizCode（网络繁忙/频次），本轮停止重试")
+                return FetchOutcome.Rejected(bizCode)
+            }
+            EventLog.warn("STATUS", "车况接口业务错误：code=$bizCode，message=$msg（本轮无数据）")
+            return FetchOutcome.NoData(bizCode, msg, sessionAgeMs())
+        }
+        val timeRaw = dd.opt("time")
+        val frame = StatusFrame(
+            // ★ 缺失 ⇒ **0**，不再回落当前秒（docs/56 §7）。回落等于给"没有时间戳的数据"
+            //   伪造「刚刚采到」的身份；置 0 后所有消费侧都会算出巨大 age，按垃圾帧丢弃。
+            timeSec = (timeRaw as? Number)?.toLong() ?: 0L,
             leftFrontDoor = dd.optInt("leftFrontDoor", -1).takeIf { it >= 0 },
             powerGear = dd.optInt("powerGear", -1).takeIf { it >= 0 },
             requestSerial = serial,
             doorLockFL = dd.optInt("leftFrontDoorLock", -1).takeIf { it >= 0 },
             vehicleState = dd.optInt("vehicleState", -1).takeIf { it >= 0 },
             speedKmh = parseSpeed(dd),
+            // B-③：车机连接态/在线态原样透传（null = 该车型没上报，**绝不能把"没报"当"在线"**）
+            connectState = dd.optInt("connectState", Int.MIN_VALUE)
+                .takeIf { it != Int.MIN_VALUE },
+            onlineState = (dd.optInt("onlineStatus", Int.MIN_VALUE).takeIf { it != Int.MIN_VALUE }
+                ?: dd.optInt("onlineState", Int.MIN_VALUE).takeIf { it != Int.MIN_VALUE }),
         )
+        val allNull = frame.leftFrontDoor == null && frame.powerGear == null &&
+            frame.doorLockFL == null && frame.vehicleState == null && frame.speedKmh == null
+        StatusDump.record(
+            kind = when {
+                allNull -> "rtResult-empty"
+                frame.timeSec <= 0 -> "rtResult-ts0"
+                else -> "rtResult-ok"
+            },
+            path = PATH_RT_RES,
+            http = code,
+            raw = body,
+            decoded = d,
+            parsed = describeFrame(frame, dd, timeRaw),
+            note = if (allNull) "data 里门/锁/上电/车速全为 null（服务端未给字段）"
+            else "已解析出帧",
+        )
+        // ★ 2026-12-05（B-③）：`code=0` 但 data 是空对象 —— 官方称之为「空壳」
+        //   （114 字段全 0、onlineState=-1、时间戳 1970）。它不是帧，是"还没有数据"。
+        //   旧实现把它当帧返回，于是消费侧判成"时间戳不可信 → 整帧丢弃"，日志和真故障混在一起。
+        if (allNull) {
+            return FetchOutcome.NoData("empty", "data 里门/锁/上电/车速全为 null（空壳帧）", sessionAgeMs())
+        }
+        if (frame.connectState == -1) {
+            logCarOfflineThrottled(frame.onlineState)
+        }
+        return FetchOutcome.Frame(frame)
+    }
+
+    /**
+     * 「车机离线」的限流日志（60 s 一条）。
+     *
+     * 【2026-12-05 11:13 勘误】原实现只要 `connectState == -1` 就写 WARN「车机离线」，
+     * 但实测同一帧里 `onlineStatus = 1`（在线）—— 说明 `connectState` 更像**蓝牙链路连接态**，
+     * 不是"车机在不在云上"。把"蓝牙没连"说成"车机离线"，会把人往"车端沉默"的方向带偏，
+     * 而真实原因可能是别的。所以：
+     *   · `onlineState == 2`（第三方口径的唯一离线值）→ WARN「车机离线」；
+     *   · 其余（含 `onlineState` 缺省）→ DEBUG 如实记原值，不下结论。
+     */
+    private fun logCarOfflineThrottled(onlineState: Int?) {
+        val now = System.currentTimeMillis()
+        if (now - lastOfflineLogAt < 60_000L) return
+        lastOfflineLogAt = now
+        if (onlineState == 2) {
+            EventLog.warn(
+                "STATUS",
+                "车机离线（onlineStatus=2）：云端给的是最后一次上报的冻结快照，门/锁值不代表现状",
+            )
+        } else {
+            EventLog.debug(
+                "STATUS",
+                "connectState=-1 但 onlineStatus=${onlineState ?: "未上报"}：仅蓝牙链路未连，不断言车机离线",
+            )
+        }
+    }
+
+    /**
+     * 帧字段摘要（dump 用）：谁有值、谁缺、`time` 是否为 0/缺失。
+     *
+     * `dataKeys=` 是解密后 `data` 对象的字段数 —— 它为 0 就说明服务端给了空对象，
+     * 与「给了对象但没这几个字段」是两种不同的故障。
+     */
+    private fun describeFrame(f: StatusFrame, dd: JSONObject, timeRaw: Any?): String {
+        val timeTxt = when {
+            timeRaw == null -> "time缺失(已置0→按垃圾帧丢弃)"
+            f.timeSec <= 0 -> "time=$timeRaw(≤0)"
+            else -> "time=${f.timeSec}"
+        }
+        return "$timeTxt leftFrontDoor=${f.leftFrontDoor ?: "null"} " +
+            "doorLockFL=${f.doorLockFL ?: "null"} powerGear=${f.powerGear ?: "null"} " +
+            "vehicleState=${f.vehicleState ?: "null"} speed=${f.speedKmh ?: "null"} " +
+            "dataKeys=${dd.length()}"
     }
 
     /**
@@ -454,77 +627,227 @@ object WatchRequest {
         return RemoteControlResult(code, decryptResponse(body))
     }
 
+    // ---- 取帧会话（一次触发 + 同 serial 轮询，2026-12-05 用户拍板 A）----
+    //
+    // 会话状态是**进程级**的：宿主内 M1 轮询、复核、解锁等待会并存，必须共用同一个
+    // serial —— 官方实测「并发触发会互相顶掉云端的 requestSerial」，各发各的等于互相作废。
+    // 跨进程（蓝牙 / tsmclient / system_server）各有一份，这是架构 C 的既定边界，
+    // 本轮不动（那条属于 C-③「窗口期让蓝牙侧预取暂停」，未拍板）。
+
+    private val rtLock = Any()
+    @Volatile private var rtVin: String? = null
+    @Volatile private var rtSerial: String? = null
+    @Volatile private var rtTriggeredAt = 0L
+    @Volatile private var rtLastPollAt = 0L
+    @Volatile private var rtLastTriggerTryAt = 0L
+    @Volatile private var rtLastOutcome: FetchOutcome? = null
+    @Volatile private var lastOfflineLogAt = 0L
+
     /**
-     * **M2 专用取帧（B 优化，2026-11-08 真机实测后）**：
-     * 跳过 `getStatusNow` 那一跳，**直接 rt 两步**，并用 `pollMs` 轮询替代
-     * 原来 `getStatusNow` 里的 `sleep(500)` + `rtRequest→rtResult` 的 `sleep(2000)`。
+     * 这个 serial 已经**采到过一份陈旧快照**，下一轮必须重新触发。
      *
-     * 为什么可以跳过：M2 只消费 `time`（新鲜度）+ `powerGear`（G-6 已上电），
-     * **不需要 `leftFrontDoor`**（那是 M1 门开判据）。原路径先查 66 字段的
-     * `getStatusNow`、发现无门字段才补 rt 两步，对 M2 是纯浪费一跳。
+     * 【依据】第三方 `qinl-car 3.26.116`（`WatchCloud.kt:3.20.38` 注释）：把同一串号连查
+     * 60 次，实质只有 1 次采样 —— 云端对同一 `requestSerial` 返回的是**那一次的快照**，
+     * 不会因为多问几遍就变新（他们实测 42 s 里 request 发了 0 次、result 打了 40 次，
+     * 44 秒的人拉门/上车一次也没采到）。他们的修法就是「每采到一份有效快照就作废串号」。
      *
-     * 数据源一致性：`powerGear` 在 `getStatusNow`（座舱）与 `vehicleRealTimeResult`
-     * （TBOX）取值不同（E 路线 C.4 实测 0 vs 1），**必须固定用 rtResult 这一源**，
-     * 故本方法不使用 `getStatusNow` 的帧。
-     *
-     * @param maxAgeSec 新鲜度阈值（M2 固定 30，见 `BridgeContract.M2_STATUS_MAX_AGE_SEC`）
-     * @param pollMs    轮询间隔（默认 250 ms）
-     * @param maxTries  最多查询次数（默认 8 → 上限约 4 s，通常 1~2 次即新鲜）
-     * @return 最新帧（可能仍陈旧，由调用方判定）；`null` = rtRequest 失败
+     * 我们照此办理，但只在**这份快照陈旧/无时间戳**时作废：`code=29` 时串号还留着
+     * （车机正在推，换号等于重新排队）。成本受 [BridgeContract.RT_TRIGGER_MIN_GAP_MS]
+     * 约束（最快 1 次/3 s）。
      */
+    @Volatile private var rtNeedNewSerial = false
+
+    /** 距本次触发过去了多久（ms）；无会话返回 0。 */
+    private fun sessionAgeMs(now: Long = System.currentTimeMillis()): Long =
+        if (rtTriggeredAt <= 0L) 0L else (now - rtTriggeredAt).coerceAtLeast(0L)
+
     /**
-     * 取一帧新鲜车况（rt 两步 + 短轮询）。
-     *
-     * @param budgetMs **总时间预算**（毫秒）。0 = 不设限（旧行为，授权/诊断流程用）。
-     *
-     * 【为什么需要预算】2026-11-12 22:5x 核对：单帧最多 3 次 HTTP
-     * （`rtRequest` + 两次 `rtResult`），而 `post` 默认 connect 5s / read 8s
-     * ⇒ **单帧最坏 39 秒**。而 NFC-M2 的窗口只有 **15 秒** —— 只要第一次请求卡住，
-     * 整个窗口就废了，日志上表现为 `NFC_M2_TIMEOUT`，与「判据不成立」无法区分。
-     *
-     * 传了 budget 之后：每步超时按剩余时间动态收缩（connect ≤ left/3、read ≤ left/2），
-     * 预算耗尽立即返回已拿到的帧（可能为 null），**绝不把整个窗口耗在一次请求上**。
+     * 关窗/换车时清会话，让下一个窗口从新触发开始（否则会立刻复用上个窗口的旧结论）。
+     * 由 `StatusPoller.stop()` 调用。
      */
-    fun fetchFreshStatus(
-        cred: Credential,
-        maxAgeSec: Int,
-        pollMs: Long = 250L,
-        maxTries: Int = 8,
+    fun resetRtSession() {
+        synchronized(rtLock) {
+            rtVin = null
+            rtSerial = null
+            rtTriggeredAt = 0L
+            rtLastPollAt = 0L
+            rtLastOutcome = null
+            rtNeedNewSerial = false
+        }
+    }
+
+    private fun serialUsable(cred: Credential, now: Long): Boolean {
+        val s = rtSerial
+        return !rtNeedNewSerial && s != null && rtVin == cred.vin &&
+            rtTriggeredAt > 0L && now - rtTriggeredAt <= BridgeContract.RT_SERIAL_TTL_MS
+    }
+
+    /**
+     * 确保有一个可用的 `requestSerial`：**能用旧的就绝不重新触发**。
+     *
+     * 触发只在三种情况下发生：① 没有会话；② serial 超 [BridgeContract.RT_SERIAL_TTL_MS]；
+     * ③ 换了车（VIN 变了）。触发本身串行 + 有最小间隔，失败时不会每个 tick 重打一次。
+     */
+    private fun ensureSerial(cred: Credential, leftMs: Long): String? {
+        if (serialUsable(cred, System.currentTimeMillis())) return rtSerial
+        synchronized(rtLock) {
+            val now = System.currentTimeMillis()
+            if (serialUsable(cred, now)) return rtSerial
+            if (now - rtLastTriggerTryAt < BridgeContract.RT_TRIGGER_MIN_GAP_MS) {
+                // 刚触发失败过：不重打（否则网络一断就是每 tick 一次请求风暴）
+                return null
+            }
+            rtLastTriggerTryAt = now
+            val oldSerial = rtSerial
+            // 必须在清 `rtNeedNewSerial` 之前捕获：它区分「主动作作废旧号」与「TTL 到点换号」
+            val staleForced = rtNeedNewSerial
+            val waitedMs = if (oldSerial != null) now - rtTriggeredAt else 0L
+            val s = guardedStep(leftMs) { rtRequest(cred) }
+            if (s == null) {
+                EventLog.warn(
+                    "RT_SESSION",
+                    "重新触发失败" + if (oldSerial != null) "（旧 serial 已用满 ${waitedMs / 1000}s）" else "",
+                )
+                return null
+            }
+            rtVin = cred.vin
+            rtSerial = s
+            rtTriggeredAt = now
+            rtLastPollAt = 0L
+            rtLastOutcome = null
+            rtNeedNewSerial = false
+            EventLog.debug(
+                "RT_SESSION",
+                when {
+                    oldSerial == null -> "新触发 serial=…${s.takeLast(4)}（本次窗口第一帧）"
+                    staleForced -> "上一份快照陈旧/无时间戳 → 换号重新触发 serial=…${s.takeLast(4)}" +
+                        "（现号只用了 ${waitedMs}ms）"
+                    else -> "serial 用满 ${waitedMs}ms 无新数据 → 重新触发 serial=…${s.takeLast(4)}"
+                },
+            )
+            return s
+        }
+    }
+
+    /**
+     * 打一次 `vehicleRealTimeResult`（受 1.5 s 节流）。
+     *
+     * 节流不是"省流量"，是**纠错**：车把数据推上云要 3~6 s，1 s 一次的 result 只会在
+     * 同一份空壳上反复空转，还会把云端推向限流。节流期内直接交回上一次的结论
+     * （[FetchOutcome.NoData] 的 `sessionAgeMs` 会重新算），调用方不会因此空转。
+     *
+     * @param force 忽略节流（模块 App 手动"获取车况"按钮用）
+     */
+    private fun pollOnce(cred: Credential, leftMs: Long, force: Boolean): FetchOutcome {
+        val serial = ensureSerial(cred, leftMs) ?: return FetchOutcome.Failed("trigger")
+        synchronized(rtLock) {
+            val now = System.currentTimeMillis()
+            if (!force && rtLastPollAt > 0L && now - rtLastPollAt < BridgeContract.RT_POLL_GAP_MS) {
+                val cached = rtLastOutcome
+                if (cached != null) {
+                    return if (cached is FetchOutcome.NoData) {
+                        cached.copy(sessionAgeMs = sessionAgeMs(now))
+                    } else cached
+                }
+            }
+            val o = guardedStep(leftMs) { rtResult(cred, serial) } ?: FetchOutcome.Failed("budget")
+            // 陈旧/无时间戳快照 ⇒ 作废串号，下一轮换新触发（同一串号只会一直回同一份快照）
+            if (o is FetchOutcome.Frame) {
+                val age = System.currentTimeMillis() / 1000 - o.frame.timeSec
+                if (o.frame.timeSec <= 0L || age > BridgeContract.FRAME_MAX_AGE_POWER_SEC) {
+                    rtNeedNewSerial = true
+                }
+            }
+            rtLastPollAt = System.currentTimeMillis()
+            rtLastOutcome = o
+            return o
+        }
+    }
+
+    /**
+     * 取一帧车况的**完整结论**（A 的核心实现）：一次触发 + 同 serial 轮询。
+     *
+     * 语义：拿到帧就返回；`NoData` 表示"云端受理、车机还在推"；`Rejected` 表示云端明确拒绝
+     * （调用方应停手）；`Failed` 是真故障。
+     *
+     * @param maxTries   最多请求次数（含首次）；受节流约束，短期内重复调用会直接复用结论
+     * @param retryGapMs 两次请求的最小间隔（**≥600 ms**，绝不打成突发）
+     * @param budgetMs   总时间预算；0 = 不设限
+     * @param force      忽略 1.5 s 节流（手动刷新）
+     */
+    fun pollStatus(
+        cred: Credential?,
         budgetMs: Long = 0L,
-    ): StatusFrame? {
+        maxTries: Int = 2,
+        retryGapMs: Long = 800L,
+        force: Boolean = false,
+    ): FetchOutcome {
+        if (cred == null) return FetchOutcome.Failed("noCred")
         val t0 = System.currentTimeMillis()
-        // Long.MAX_VALUE 表示「不限」，避免 left() 参与除法时溢出
         val unlimited = budgetMs <= 0L
         fun left(): Long =
             if (unlimited) Long.MAX_VALUE else (budgetMs - (System.currentTimeMillis() - t0))
 
-        val serial = guardedStep(left()) { rtRequest(cred) } ?: return null
-        var last: StatusFrame? = null
+        var last: FetchOutcome = FetchOutcome.NoData("", "", sessionAgeMs())
         var i = 0
         while (i < maxTries) {
-            if (left() <= 700L) {
-                // 预算不足再来一次：把已有的（可能是陈旧帧）交回去，让上层自己判新鲜度
-                return last
+            val l = left()
+            if (l <= 700L) return if (i == 0) FetchOutcome.Failed("budget") else last
+            val o = pollOnce(cred, l, force && i == 0)
+            when (o) {
+                // 拿到帧 / 云端明确拒绝 / **云端已受理但暂无数据** —— 本轮都已有定论，立即交回。
+                //
+                // 【为什么 NoData 不再在本 tick 内重试】TTL 降到 2 s 后，800 ms 后重试同一个
+                // serial 必然仍回空（车机推上来要 3~6 s），而且会被 RT_POLL_GAP_MS 节流挡住、
+                // 直接把缓存回放一遍 —— 纯空转。空转的代价不只是白费 800 ms：tick 走的是
+                // `scheduleWithFixedDelay`，单次耗时会把下一次采样整体后移，**反而拉低采样密度**
+                // （2 s 的目标节奏就被拖成 2.8 s）。下个 tick 自然再来，那时串号已到点换新。
+                is FetchOutcome.Frame,
+                is FetchOutcome.Rejected,
+                is FetchOutcome.NoData -> return o
+                is FetchOutcome.Failed -> {
+                    // 触发失败受 RT_TRIGGER_MIN_GAP_MS 地板约束，紧接着重试一定被挡回 null
+                    // ⇒ 不 sleep，本 tick 直接收手（真网络故障下个 tick 再来）。
+                    if (o.stage == "trigger") return o
+                    last = o
+                }
             }
-            val f = guardedStep(left()) { rtResult(cred, serial) }
-            if (f != null) {
-                last = f
-                val age = System.currentTimeMillis() / 1000 - f.timeSec
-                if (age <= maxAgeSec) return f
-            }
-            if (i < maxTries - 1) {
-                val l = left()
-                if (l <= 900L) return last
+            i++
+            if (i < maxTries) {
+                val l2 = left()
+                if (l2 <= 900L) return last
                 try {
-                    Thread.sleep(if (unlimited) pollMs else minOf(pollMs, l - 600L).coerceAtLeast(0L))
+                    Thread.sleep(minOf(retryGapMs, l2 - 600L).coerceAtLeast(0L))
                 } catch (_: InterruptedException) {
                     return last
                 }
             }
-            i++
         }
         return last
     }
+
+    /**
+     * 取一帧车况（rt 两步）。**取帧层不判新鲜度** —— 2026-12-05 用户拍板「取帧用帧分离」。
+     *
+     * 【语义】拿到**任何一帧就返回，超龄也返回**；只有拿不到（网络/受理/业务错误）才重试。
+     *
+     * 【为什么不再按 age 重试】12-04 实测：车休眠时服务端要么回 `code=29 暂无车况数据`，
+     * 要么反复回同一份 16.8 分钟前的快照。旧实现按 `maxAgeSec` 轮询，**600 ms 内连发
+     * 3~8 次请求** —— 既拿不到新数据，又正好踩 BYD 侧的限流。超龄帧本身不是废数据
+     * （`powerGear` 这类慢变量照样可信），新鲜度该由消费侧按字段判：
+     * 见 `BridgeContract` 的字段级帧龄表。
+     *
+     * @return 最新一帧（**可能很旧**，调用方必须自行判帧龄）；`null` = 本轮确实取不到。
+     *   需要区分"为什么取不到"的调用方请直接用 [pollStatus]。
+     */
+    fun fetchFreshStatus(
+        cred: Credential,
+        maxTries: Int = 2,
+        retryGapMs: Long = 800L,
+        budgetMs: Long = 0L,
+    ): StatusFrame? =
+        (pollStatus(cred, budgetMs = budgetMs, maxTries = maxTries, retryGapMs = retryGapMs)
+            as? FetchOutcome.Frame)?.frame
 
     /**
      * 在剩余预算内执行一次 HTTP 步骤。
@@ -546,14 +869,31 @@ object WatchRequest {
         return withTimeout(conn, read, block)
     }
 
-    /** remoteAwakeRequest：G-4 唤醒（本窗最多 1 次；有效性【不知道】）。 */
+    /**
+     * remoteAwakeRequest：G-4 唤醒（本窗最多 1 次；有效性【不知道】）。
+     *
+     * ⚠️ 2026-12-05 之前**没有任何调用点** —— `StatusPoller.WatchClient.awake()` 里只有一行
+     * 假日志。今天接上了，所以这里必须把 HTTP 结果如实写出来，否则又一次"看不见它有没有发生"。
+     */
     fun awake(cred: Credential?): Boolean {
         if (cred == null) return false
-        val (inner, _, _) = buildInner("remoteAwakeRequest", cred) ?: return false
+        val (inner, _, _) = buildInner("remoteAwakeRequest", cred) ?: run {
+            EventLog.warn("AWAKE", "唤醒请求报文构造失败")
+            return false
+        }
         val st = (System.currentTimeMillis() / 1000).toString()
-        val payload = wrapAndEncrypt(inner, st) ?: return false
-        val (code, _) = post(PATH_AWAKE, "{\"request\":\"$payload\"}") ?: return false
-        return code in 200..299
+        val payload = wrapAndEncrypt(inner, st) ?: run {
+            EventLog.warn("AWAKE", "唤醒请求外层包装失败（白盒表未就绪？）")
+            return false
+        }
+        val res = post(PATH_AWAKE, "{\"request\":\"$payload\"}") ?: run {
+            EventLog.warn("AWAKE", "唤醒请求发送失败/超时")
+            return false
+        }
+        val (code, _) = res
+        val ok = code in 200..299
+        EventLog.info("AWAKE", "remoteAwakeRequest → HTTP $code（${if (ok) "已受理" else "失败"}）")
+        return ok
     }
 }
 

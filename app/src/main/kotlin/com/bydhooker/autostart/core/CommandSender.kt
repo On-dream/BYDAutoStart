@@ -237,8 +237,7 @@ object CommandSender {
         while (System.currentTimeMillis() - startTs <= BridgeContract.DEF_VERIFY_TIMEOUT_MS_M2) {
             try {
                 // 复核走 M2 轻量取帧（rt 两步 + 短轮询），数据源与下发前判定一致
-                val frame = WatchRequest.fetchFreshStatus(
-                    cred, BridgeContract.M2_STATUS_MAX_AGE_SEC, pollMs = 200L, maxTries = 3)
+                val frame = WatchRequest.fetchFreshStatus(cred, maxTries = 2)
                 if (frame != null) {
                     val age = System.currentTimeMillis() / 1000 - frame.timeSec
                     // 观测日志：复核期间到底取到什么（2026-11-09 实测出现「车已上电但
@@ -254,7 +253,7 @@ object CommandSender {
                         "复核：age=${age}s，time=${frame.timeSec}，powerGear=${frame.powerGear}" +
                             "，doorLock=${frame.doorLockFL}，vehicleState=${frame.vehicleState}",
                     )
-                    if (frame.powerGear == 3 && age <= BridgeContract.M2_STATUS_MAX_AGE_SEC) {
+                    if (frame.powerGear == 3 && age <= BridgeContract.FRAME_MAX_AGE_POWER_SEC) {
                         val elapsed = System.currentTimeMillis() - startTs
                         EventLog.info("VERIFY_OK", "复核通过：车辆已上电（下发后 ${elapsed} ms）")
                         return true

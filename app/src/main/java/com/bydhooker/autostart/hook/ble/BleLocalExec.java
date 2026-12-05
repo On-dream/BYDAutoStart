@@ -62,7 +62,7 @@ public final class BleLocalExec {
     /**
      * 车况复核专用线程（4.8.1）。
      *
-     * 【为什么必须单独一条】复核最长会给到 6 s（门锁）+ 12 s（下电），而它原来是跑在
+     * 【为什么必须单独一条】复核最长会给到 12 s（门锁）+ 12 s（下电），而它原来是跑在
      * `EXEC` 上的、并且期间一直占着 `IN_FLIGHT` —— 那意味着这十几秒内人走回来触发解锁，
      * `onHit` 会直接打一行 DEBUG「上一次下发还在跑，忽略本次命中」然后**丢掉这次解锁**。
      * 把复核挪出来之后，`runLockFlow` 发完指令就释放 `IN_FLIGHT`，复核只负责写日志。
@@ -629,7 +629,7 @@ public final class BleLocalExec {
         // 【也是后续"落锁成功通知"的判据来源】通知要说的"成功"必须由这里给出，
         // 不能拿"云端受理"冒充。
         //
-        // 4.8.1：**异步**执行（`VERIFY` 线程）。复核最长会跑到 6+12 s，原来是同步跑在
+        // 4.8.1：**异步**执行（`VERIFY` 线程）。复核最长会跑到 12+12 s，原来是同步跑在
         // `EXEC` 上并占着 `IN_FLIGHT`，等于在这十几秒里把"人走回来要解锁"那次请求丢掉。
         // 4.9.0：复核结论同时驱动岛与留存通知（docs/53），所以把"用户是否开了下电"也传进去 ——
         // 用来区分"下电失败"和"下电根本没执行"。
@@ -659,8 +659,8 @@ public final class BleLocalExec {
     /**
      * 落锁/下电之后的**车况复核**（4.3.3；4.8.1 拆成两个预算 + 分级结论）。
      *
-     * 判据（只认新鲜帧，`age ≤ M2_STATUS_MAX_AGE_SEC`）：
-     * · 已锁 = `doorLockFL == 2`（rt-result-1 实测语义）
+     * 判据（帧龄按字段卡，2026-12-05 起取帧层不再卡年龄）：
+     * · 已锁 = `doorLockFL == 2` 且 `age ≤ FRAME_MAX_AGE_LOCK_SEC`
      * · 已下电 = `powerGear` 有值且 `!= 3`（3=已上电是唯一实测确认的值；0/1 语义未知，
      *   但**都不是"已上电"**，所以用"!=3"判断"没上电"是可用的）
      *
@@ -670,7 +670,7 @@ public final class BleLocalExec {
      * 老版本用「3 次 / 1.5 s」这一个窗口同时卡两件事，慢的那个必然经常判不出来，
      * 于是每次落锁都留一条 WARN「复核未达成」，把真正的锁失败也淹了。
      *
-     * 现在：门锁 6 s（{@code BLE_VERIFY_LOCK_BUDGET_MS}）、下电 12 s
+     * 现在：门锁 12 s（{@code BLE_VERIFY_LOCK_BUDGET_MS}，2026-12-05 由 6 s 上调）、下电 12 s
      * （{@code BLE_VERIFY_POWER_BUDGET_MS}）、间隔 2 s（{@code BLE_VERIFY_INTERVAL_MS}）。
      * 任一判据满足就只等另一个，两个都满足立刻退出。运行在 [VERIFY] 线程，不阻塞下发。
      *
@@ -697,8 +697,7 @@ public final class BleLocalExec {
             rounds++;
             com.bydhooker.autostart.model.StatusFrame f = null;
             try {
-                f = WatchRequest.INSTANCE.fetchFreshStatus(
-                        cred, BridgeContract.M2_STATUS_MAX_AGE_SEC, 200L, 3, 2500L);
+                f = WatchRequest.INSTANCE.fetchFreshStatus(cred, 2, 800L, 2500L);
             } catch (Throwable t) {
                 EventLog.INSTANCE.debug("BLE_AUTOLOCK",
                         "复核第 " + rounds + " 次异常：" + t.getClass().getSimpleName());
@@ -706,12 +705,26 @@ public final class BleLocalExec {
             if (f != null) {
                 lastDoorLock = f.getDoorLockFL() == null ? -1 : f.getDoorLockFL();
                 lastPowerGear = f.getPowerGear() == null ? -1 : f.getPowerGear();
-                long age = System.currentTimeMillis() / 1000 - f.getTimeSec();
-                EventLog.INSTANCE.debug("BLE_AUTOLOCK", "复核第 " + rounds + " 次：age=" + age
-                        + "s，doorLock=" + lastDoorLock + "，powerGear=" + lastPowerGear);
-                if (age <= BridgeContract.M2_STATUS_MAX_AGE_SEC) {
-                    if (lastDoorLock == 2) lockOk = true;
-                    if (lastPowerGear >= 0 && lastPowerGear != 3) powerOk = true;
+                // 【2026-12-05】time=0 ⇒ 没有时间锚点，算出来的 age 会是 17 亿秒（日志噪音），
+                // 也没有任何字段可采信（12-05 10:17 就是这样打了一行 age=1796437023s）。
+                if (f.getTimeSec() <= 0L) {
+                    EventLog.INSTANCE.debug("BLE_AUTOLOCK", "复核第 " + rounds
+                            + " 次：车况无时间戳（time=0，车机未上报）→ 不采信");
+                } else {
+                    long age = System.currentTimeMillis() / 1000 - f.getTimeSec();
+                    EventLog.INSTANCE.debug("BLE_AUTOLOCK", "复核第 " + rounds + " 次：age=" + age
+                            + "s，doorLock=" + lastDoorLock + "，powerGear=" + lastPowerGear);
+                    // ★ 2026-12-05：取帧层已不再按年龄重试，所以这里**必须**自己卡帧龄
+                    //   （否则会拿一份被重试凑出来的旧帧当"刚发生的变化"）。两个判据分档：
+                    //   锁是快变量（车端 1~2 s 回写）用 30 s；下电是慢变量也用 30 s，
+                    //   但语义不同——见 BridgeContract 的字段级帧龄表。
+                    if (age <= BridgeContract.FRAME_MAX_AGE_LOCK_SEC && lastDoorLock == 2) {
+                        lockOk = true;
+                    }
+                    if (age <= BridgeContract.FRAME_MAX_AGE_POWER_SEC
+                            && lastPowerGear >= 0 && lastPowerGear != 3) {
+                        powerOk = true;
+                    }
                 }
             }
 

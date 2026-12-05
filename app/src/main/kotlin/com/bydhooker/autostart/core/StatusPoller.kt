@@ -3,8 +3,9 @@ package com.bydhooker.autostart.core
 import com.bydhooker.autostart.bridge.BridgeContract
 import com.bydhooker.autostart.bridge.ConfigStore
 import com.bydhooker.autostart.model.Credential
-import java.util.concurrent.ScheduledFuture
+import com.bydhooker.autostart.model.FetchOutcome
 import com.bydhooker.autostart.model.StatusFrame
+import java.util.concurrent.ScheduledFuture
 
 /**
  * 车况轮询（`15` §4.1 ④ / §5 G-2..G-5d）。
@@ -14,12 +15,36 @@ import com.bydhooker.autostart.model.StatusFrame
  * 可独立单测）。
  *
  * 流程（每个 tick）：
- * 1. 取帧（网络失败 → WARN + 不计陈旧；G-9 精神：不重试单次失败）
- * 2. G-3 新鲜度：now - time > 30s → 陈旧帧**整帧丢弃**、staleStreak++、
- *    **不更新 lastLf**（G-5d 解耦）；连续 3 轮且本窗未唤醒 → 一次
- *    remoteAwakeRequest（G-4+A7，本窗最多 1 次；有效性【不知道】不默认）
- * 3. 新鲜帧 → Gate.evaluate → HIT/SKIP（GATE_HIT 带 initial/edge 分类）
- * 4. 窗口超时 → closeWindow("timeout")
+ * 1. 取帧（[StatusSource.poll]，**一次触发 + 同 serial 轮询**；2026-12-05 A）
+ * 2. 按结论分流（2026-12-05 B）：
+ *    · [FetchOutcome.NoData] —— 云端已受理、车机还没把数据推上来。**不是失败**：
+ *      宽限期（[BridgeContract.RT_READY_WAIT_MS]）内不判陈旧，只在触发满
+ *      [BridgeContract.RT_AWAKE_AFTER_MS] 时唤醒车端一次；
+ *    · [FetchOutcome.Rejected] —— 云端明确拒绝（224/2），本 tick 停手、计陈旧；
+ *    · [FetchOutcome.Failed] —— 网络/HTTP/解密真故障，不判陈旧（G-9：单次失败不重试）；
+ *    · [FetchOutcome.Frame] —— 进来判定。
+ * 3. **帧龄按字段判**（2026-12-05 取帧/用帧分离，取代 G-3 的「整帧丢弃」）：
+ *    · `timeSec<=0` 或 age>1 天 → 时间戳不可信，整帧丢弃、staleStreak++；
+ *    · 门值超 `dataAgeLimitSec` → 默认降级 null（G-5 未知不触发），但**只对
+ *      「首帧即开」生效**；出现 `0→1` 沿时按边沿采信（[BridgeContract.DOOR_EDGE_ON_STALE]）；
+ *    · 门锁超 30 s → 不更新 lockTs；`powerGear` 超 30 s → 降级 null（不做 G-6 跳过）。
+ * 4. 新鲜帧 → Gate.evaluate → HIT/SKIP（GATE_HIT 带 initial/edge 分类）
+ * 5. 窗口超时 → closeWindow("超时")
+ *
+ * 【为什么不再整帧丢弃】车休眠时服务端只会反复给同一份旧快照（12-04 实测 16.8 分钟前的
+ * 数据 + `code=29`），丢掉就等于白查一次；而慢变量在旧帧里照样可信。取帧层也
+ * 不再为「不够新鲜」重试 —— 那会在 600 ms 内连发 3~8 次请求，踩服务端限流。
+ *
+ * 【为什么"暂无数据"不再算失败】12-05 09:38 那次「上电未确认」：窗口开了 60 s，却在
+ * 12 s 时被「连续 5 次数据陈旧」关掉，而真正原因是取帧层每秒重新触发、每次都撞在
+ * "车机还没推上来"的空窗里。第三方实现（`qinl-car 3.26.116`）的注释写得很直白：
+ * 「云端受理了但暂时没数据 —— 继续等，不算失败」。现在照此办理。
+ *
+ * 【★ 2026-12-05 10:15 再翻一次：**不再因陈旧关窗**】同样的 60 s 窗，10:15:55 开、
+ * 10:16:07 就被「数据持续陈旧」关掉（12 s），而那一整段 `time` 冻在 09:51:18、
+ * `doorLockFL` 却从 2 变成 1（记录在刷新）。用户 10:16 就站在车边（rssi -43）。
+ * 结论：陈旧只说明「门值现在不可用」，不说明「这窗没戏」—— 关窗权只留给
+ * 超时、命中、云端明确拒绝；陈旧只驱动唤醒节奏。`staleStreak` 不再有阈值语义。
  */
 object StatusPoller {
 
@@ -33,6 +58,18 @@ object StatusPoller {
          *   （单帧最坏 3 次 HTTP，旧实现下可达 39 s，而 NFC-M2 窗口只有 15 s）。
          */
         fun fetch(cred: Credential?, budgetMs: Long = 0L): StatusFrame?
+
+        /**
+         * 同一次取帧，但带「为什么没有」（M1 窗口用；默认实现退化为 [fetch]）。
+         */
+        fun poll(cred: Credential?, budgetMs: Long = 0L): FetchOutcome =
+            fetch(cred, budgetMs)?.let { FetchOutcome.Frame(it) } ?: FetchOutcome.Failed("unknown")
+
+        /** remoteAwakeRequest（G-4/A7）。默认 = 无此能力。 */
+        fun awake(cred: Credential?): Boolean = false
+
+        /** 关窗时清取帧会话（无状态实现可不覆写）。 */
+        fun reset() {}
     }
 
     @Volatile var source: StatusSource? = null
@@ -54,6 +91,11 @@ object StatusPoller {
      */
     private const val MIN_FETCH_BUDGET_MS = 2_000L
 
+    /** 上次真正发唤醒请求的时间（全局地板 [BridgeContract.AWAKE_MIN_GAP_MS]）。 */
+    @Volatile private var lastAwakeAt = 0L
+    /** 只为「被地板挡下」的日志去重（按 lastAwakeAt 记，一个地板窗口只记一条）。 */
+    @Volatile private var awakeSkipLoggedAt = 0L
+
     @Synchronized
     fun start() {
         if (future != null && future?.isDone == false) return
@@ -63,7 +105,7 @@ object StatusPoller {
         }
         val interval = ConfigStore.pollIntervalMs.toLong().coerceAtLeast(500)
         future = NetExecutor.scheduleWithDelay({ tick() }, 0, interval)
-        EventLog.debug("POLL", "轮询启动：interval=${interval}ms")
+        EventLog.debug("POLL", "轮询启动：interval=${interval}ms（result 请求另有 1.5 s 节流）")
     }
 
     @Synchronized
@@ -73,6 +115,11 @@ object StatusPoller {
         } catch (_: Throwable) {
         } finally {
             future = null
+        }
+        // 关窗即清取帧会话：下一个窗口必须从新触发开始，不能复用上一个窗口的结论
+        try {
+            source?.reset()
+        } catch (_: Throwable) {
         }
     }
 
@@ -85,6 +132,12 @@ object StatusPoller {
                 return
             }
             val cred = CredentialVault.current()
+            if (cred == null) {
+                // 没有凭据时取帧必然失败，原来会每秒打一条 NET_TIMEOUT（假故障）。
+                // 开窗瞬间凭据通常已就位，这里只作兜底说明。
+                EventLog.debug("BRIDGE_UNAVAILABLE", "无凭据，本 tick 不取帧（先打开一次官方 App）")
+                return
+            }
             // 预算：本帧最多占 12 s，且不超过窗口剩余 —— 单帧最坏 3 次 HTTP，
             // 不限预算时一次卡顿就能拖掉大半个 60 s 窗口（详见 fetchFreshStatus 注释）
             val remain = WindowManager.remainingMs(now)
@@ -94,80 +147,236 @@ object StatusPoller {
                 return
             }
             val budget = minOf(remain, 12_000L)
-            val frame = source?.fetch(cred, budget) ?: run {
-                EventLog.warn("NET_TIMEOUT", "取车况超时（本 tick 不判定、不下发）")
-                return // 网络失败不计陈旧（G-9 单次失败不重试）
-            }
-            val ageLimit = ConfigStore.dataAgeLimitSec.toLong()
-            val age = now / 1000 - frame.timeSec
-            if (age > ageLimit) {
-                WindowManager.onStaleFrame()
-                // 2026-11-25 实车日志里出现过 age=1795620204s：车况时间戳字段为 0 时
-                // 会被算成"从 1970 年至今"。仍按陈旧丢弃（保守，防拿旧帧判门开），
-                // 但单独给出可辨认的日志，否则排查时只会看到一串离谱的数字。
-                if (age > 86_400L) {
-                    EventLog.warn("STATUS", "车况时间戳异常（age=${age}s > 1 天），按陈旧丢弃")
-                } else {
-                    EventLog.debug("STATUS", "数据陈旧：age=${age}s（丢弃，不更新边沿）")
-                }
-                if (WindowManager.staleStreak >= 3 && !WindowManager.awakeCalledThisWindow) {
-                    WindowManager.markAwakeCalled()
-                    WatchClient.awake(cred)
-                }
-                if (WindowManager.staleStreak >= 5) {
-                    WindowManager.closeWindow("数据持续陈旧")
-                }
+            val src = source
+            if (src == null) {
+                EventLog.error("POLL", "StatusSource 未注入（WatchRequest 未就绪）")
                 return
             }
-            WindowManager.onFreshFrame()
-            // 边沿判定需要「上一帧」的门值，先取旧值再更新（原实现传 null → 永远 initial）
-            val prevLf = WindowManager.lastLf
-            WindowManager.onLfObserved(frame.leftFrontDoor ?: -1)
-            // 门锁仅供「解锁未锁车提醒」使用（docs/45）：只在新鲜帧更新，陈旧帧不动它
-            WindowManager.onLockObserved(frame.doorLockFL, now)
-            // STATUS 观测日志：M1 门开取值（doorOpenValue=1）至今**无实测样本**，
-            // 每次轮询落一行，供真车核对「关门/开门时 leftFrontDoor 到底是几」
-            EventLog.debug(
-                "STATUS",
-                "车况：age=${age}s，门=${frame.leftFrontDoor}，锁=${frame.doorLockFL}" +
-                    "，powerGear=${frame.powerGear}，已上电=${frame.powerGear == 3}",
-            )
-            val v = Gate.evaluate(
-                frame,
-                lastLf = prevLf,
-                alreadySent = WindowManager.alreadySent,
-                doorOpenValue = ConfigStore.doorOpenValue,
-            )
-            if (v.hit) {
-                // `18` §7.1：GATE_HIT 只显示命中项中文（不列 initial/edge 模板值）
-                val kindText = if (v.rule.endsWith("initial")) "首帧即开" else "由关变开"
-                EventLog.info("GATE_HIT", "检测到主驾门开，条件成立（$kindText）")
-                // G-7：先置位，防止复核期间窗口内重复命中
-                WindowManager.markSent()
-                // ★ T05/M1 执行器接入（此前仅 markSent、从不下发）
-                //   同一 NetExecutor 线程内串行：下发 → 复核（A4），结束即关窗
-                if (cred == null) {
-                    EventLog.warn(
-                        "BRIDGE_UNAVAILABLE",
-                        "无法连接业务层：请先打开一次比亚迪官方 App",
-                    )
-                } else if (CommandSender.sendStart(cred)) {
-                    CommandSender.verify(cred)
-                }
-                WindowManager.closeWindow("复核完成")
-            } else {
-                EventLog.debug("GATE_SKIP", "未满足条件：${v.reason}")
+            when (val o = src.poll(cred, budget)) {
+                is FetchOutcome.Frame -> onFrame(cred, o.frame, now)
+                is FetchOutcome.NoData -> onNoData(cred, o, now)
+                is FetchOutcome.Rejected -> onRejected(o.code)
+                is FetchOutcome.Failed -> EventLog.warn(
+                    "NET_TIMEOUT",
+                    "取车况失败（${o.stage}），本 tick 不判定、不下发",
+                )
             }
         } catch (t: Throwable) {
             EventLog.warn("POLL_ERR", "轮询内部异常：${t.javaClass.simpleName}")
         }
     }
 
-    /** watch 客户端动作（remoteAwakeRequest / 轮询取帧；实现在 WatchRequest）。 */
+    /** 拿到帧：帧龄分档 → Gate → 下发/复核 → 关窗（原 tick 主体，一字未改口径）。 */
+    private fun onFrame(cred: Credential?, frame: StatusFrame, now: Long) {
+        val age = now / 1000 - frame.timeSec
+        // ★ 2026-12-05「取帧/用帧分离」：**超龄帧照收**，新鲜度按字段判（用户拍板）。
+        //
+        // 为什么不再整帧丢弃：车休眠时服务端只会反复给同一份旧快照，整帧丢掉等于
+        // 白查一次；而 `powerGear` 这种慢变量在旧帧里照样可信。取帧层也不再为
+        // 「不够新鲜」重试（那会在 600 ms 内连发 3~8 次请求，踩服务端限流）。
+        //
+        // 唯一的整帧丢弃：**时间戳本身不可信** —— `timeSec<=0`（服务端没给 time，
+        // rtResult 现在置 0）或 age > 1 天。这类不是旧数据，是没有时间锚点的数据。
+        if (frame.timeSec <= 0L || age > BridgeContract.FRAME_GARBAGE_AGE_SEC) {
+            WindowManager.onStaleFrame()
+            // 限流：车沉默时这类帧每 2 s 一条，全落 WARN 会把 256 KB 日志刷满（12-04 已有先例）
+            val n = WindowManager.staleStreak
+            if (n <= 3 || n % 15 == 0) {
+                EventLog.warn(
+                    "STATUS",
+                    "车况时间戳不可信（time=${frame.timeSec}，age=${age}s），整帧丢弃（第 ${n} 次）",
+                )
+            }
+            maybeAwake(cred, "连续帧时间戳不可信")
+            return
+        }
+        WindowManager.onFrameSeen()
+        // 2026-12-05 11:13：记内容指纹（判「时间在走、内容不动」的冻结快照）
+        WindowManager.observeFrame(
+            frame.timeSec,
+            "${frame.leftFrontDoor}/${frame.doorLockFL}/${frame.powerGear}/" +
+                "${frame.vehicleState}/${frame.speedKmh}",
+        )
+        val doorLimit = ConfigStore.dataAgeLimitSec.toLong()
+        val doorFresh = age <= doorLimit
+        val lockFresh = age <= BridgeContract.FRAME_MAX_AGE_LOCK_SEC
+        val powerFresh = age <= BridgeContract.FRAME_MAX_AGE_POWER_SEC
+
+        // 边沿判定需要「上一帧」的门值，先取旧值再更新（原实现传 null → 永远 initial）
+        val prevLf = WindowManager.lastLf
+        val lf = frame.leftFrontDoor
+        // ★ 2026-12-05 10:15 实测后新增：超龄帧里只认「0→1 沿」。
+        //
+        // 那次的铁证：`time` 一直停在 09:51:18（age≈1480 s），同一段时间里
+        // `doorLockFL` 却从 2 变成 1（解锁已执行）—— 记录在刷新，`time` 却不跟着走。
+        // 按帧龄一律弃门值 ⇒ `leftFrontDoor` 的 0→1 永远看不到，60 s 窗等于白开。
+        //
+        // 边沿本身是活证据（冻结快照的字段不会自己变），所以：
+        //   · 新鲜门值：照旧（含「首帧即开」）；
+        //   · 超龄门值：**只**认 prev==0 && now==1 这一种，且要求同帧锁位不是「已锁」
+        //     （第三方口径：解锁后锁位仍是 2 ⇒ 云端没刷新，门值不可信）。
+        // 开关：`BridgeContract.DOOR_EDGE_ON_STALE`，置 false 即退回旧口径。
+        val edgeOnStale = BridgeContract.DOOR_EDGE_ON_STALE && !doorFresh && lf == 1 &&
+            prevLf == 0 && frame.doorLockFL != null && frame.doorLockFL != 2
+        val useDoor = doorFresh || edgeOnStale
+
+        if (doorFresh) {
+            WindowManager.onFreshFrame()
+        } else {
+            // 门值不可用 ⇒ 仍计入陈旧计数，但**不再据此关窗**（见下）
+            WindowManager.onStaleFrame()
+            EventLog.debug(
+                "STATUS",
+                "门值超龄：age=${age}s > ${doorLimit}s（不参与门开判定，帧仍用于其他字段）",
+            )
+            maybeAwake(cred, "门值连续超龄（age=${age}s）")
+        }
+        // 门值一律记下来（时间戳可信即可）：超龄帧的「上一份是 0」是边沿判定的另一半证据。
+        // G-5d 的原意是「不许把陈旧值当现状」，不是「不许记历史」。
+        if (lf != null) WindowManager.onLfObserved(lf)
+        // 门锁仅供「解锁未锁车提醒」使用（docs/45）：只在帧龄够新时更新
+        if (lockFresh) WindowManager.onLockObserved(frame.doorLockFL, now)
+        // powerGear 超龄 ⇒ 降级为 null：宁可多发一次 start，也不能拿旧快照的
+        // 「已上电」把上电跳掉（那是「开门不上电」的直接原因）
+        val eff = frame.copy(
+            leftFrontDoor = if (useDoor) lf else null,
+            powerGear = if (powerFresh) frame.powerGear else null,
+        )
+        // STATUS 观测日志：M1 门开取值（doorOpenValue=1）至今**无实测样本**，
+        // 每次轮询落一行，供真车核对「关门/开门时 leftFrontDoor 到底是几」
+        EventLog.debug(
+            "STATUS",
+            "车况：time=${frame.timeSec}，age=${age}s，门=${frame.leftFrontDoor}，锁=${frame.doorLockFL}" +
+                "，powerGear=${frame.powerGear}，已上电=${frame.powerGear == 3}" +
+                // 连续同内容帧数 > 0 ⇒ 这一帧和上一帧字段完全相同（只有 time 变了）。
+                // 一段窗口里这个数一直很大，就是「云端冻结快照」的铁证。
+                (if (WindowManager.fpRepeatNow > 0) "，同内容+${WindowManager.fpRepeatNow}" else "") +
+                (if (doorFresh && lockFresh && powerFresh) "" else
+                    "（超龄：门${if (doorFresh) "用" else "弃"} 锁${if (lockFresh) "用" else "弃"}" +
+                        " 电${if (powerFresh) "用" else "弃"}）") +
+                (if (edgeOnStale) "｜超龄帧但门值出现 0→1，按边沿采信" else ""),
+        )
+        val v = Gate.evaluate(
+            eff,
+            lastLf = prevLf,
+            alreadySent = WindowManager.alreadySent,
+            doorOpenValue = ConfigStore.doorOpenValue,
+        )
+        if (v.hit) {
+            // `18` §7.1：GATE_HIT 只显示命中项中文（不列 initial/edge 模板值）
+            val kindText = if (v.rule.endsWith("initial")) "首帧即开" else "由关变开"
+            EventLog.info("GATE_HIT", "检测到主驾门开，条件成立（$kindText）")
+            // G-7：先置位，防止复核期间窗口内重复命中
+            WindowManager.markSent()
+            // ★ T05/M1 执行器接入（此前仅 markSent、从不下发）
+            //   同一 NetExecutor 线程内串行：下发 → 复核（A4），结束即关窗
+            if (cred == null) {
+                EventLog.warn(
+                    "BRIDGE_UNAVAILABLE",
+                    "无法连接业务层：请先打开一次比亚迪官方 App",
+                )
+            } else if (CommandSender.sendStart(cred)) {
+                CommandSender.verify(cred)
+            }
+            WindowManager.closeWindow("复核完成")
+        } else {
+            EventLog.debug("GATE_SKIP", "未满足条件：${v.reason}")
+        }
+    }
+
+    /**
+     * 「云端已受理、暂无车况数据」。
+     *
+     * **宽限期内不当失败** —— 这是 A 的配套：车机推送要 3~6 s，这段时间里每个 tick 都会
+     * 拿到 `code=29`。若照旧计陈旧，「连续 5 次」会在 5~6 s 把 60 s 窗口提前关掉，
+     * 表现就是 12-05 09:38 那次「上电未确认」（车其实还没醒）。
+     *
+     * 宽限期用**窗口级**的「多久没拿到过新鲜门值」算，而不是"距本次触发多久" ——
+     * 会话每 10 s 会重新触发，用后者会让宽限永远重新开始、陈旧计数永远不启动。
+     */
+    private fun onNoData(cred: Credential?, o: FetchOutcome.NoData, now: Long) {
+        val silentMs = (now - WindowManager.lastFreshAtMs).coerceAtLeast(0L)
+        val detail = "code=${o.code.ifEmpty { "-" }}，触发后 ${o.sessionAgeMs / 1000}s"
+        if (silentMs < BridgeContract.RT_READY_WAIT_MS) {
+            EventLog.debug("STATUS", "暂无车况数据（$detail）；车机还没推上来，继续等（不判陈旧）")
+            if (silentMs >= BridgeContract.RT_AWAKE_AFTER_MS) {
+                maybeAwake(cred, "触发后 ${silentMs / 1000}s 仍无车况")
+            }
+            return
+        }
+        // 宽限期用完仍无数据：进入自愈节奏（唤醒 + 计陈旧），但**不再据此关窗**
+        EventLog.debug("STATUS", "暂无车况数据（$detail）；已 ${silentMs / 1000}s 没有可用门值")
+        maybeAwake(cred, "连续 ${silentMs / 1000}s 无新鲜车况")
+        WindowManager.onStaleFrame()
+    }
+
+    /** 云端明确拒绝（224/2）：本 tick 停手，计陈旧（**不关窗**，等窗口自然到期）。 */
+    private fun onRejected(code: String) {
+        EventLog.warn("STATUS", "云端拒绝车况请求（code=$code，网络繁忙/频次），本 tick 停止追问")
+        WindowManager.onStaleFrame()
+    }
+
+    /**
+     * 唤醒车端（G-4/A7）。**本窗最多 [BridgeContract.AWAKE_MAX_PER_WINDOW] 次 + 全局 30 s 地板**。
+     *
+     * 2026-12-05 之前这条链路是断的：`WatchClient.awake` 里只有一行假日志，
+     * `WatchRequest.awake` 从来没被调用过。所以"连续 3 轮拿不到新鲜门值就唤醒车端"
+     * 这条自愈设计从未真正生效 —— 12-05 那些"车沉默"的场景里一次唤醒都没发出去。
+     *
+     * 12-05 10:15 再实测：窗口一开就唤醒成功（HTTP 200），**之后 50 s 车端依旧一帧不推**，
+     * 直到 10:17:03 下发落锁指令才醒 ⇒ 一次不够，本窗补第二次（地板仍挡着不会打爆云端）。
+     */
+    private fun maybeAwake(cred: Credential?, why: String) {
+        if (WindowManager.awakeCountThisWindow >= BridgeContract.AWAKE_MAX_PER_WINDOW) return
+        // 时间节奏：开窗后（或上次唤醒后）至少 [RT_AWAKE_AFTER_MS] 才叫第一次。
+        // 旧实现在"开窗第一帧就超龄"时立刻发唤醒 —— 那会儿车端多半还没来得及被唤醒，
+        // 等于白打一发；留 6 s 给"召回 + 车机推送"这条链路。
+        val now0 = System.currentTimeMillis()
+        val sinceWindow = now0 - WindowManager.windowStartTs
+        val sinceAwake = if (lastAwakeAt <= 0L) Long.MAX_VALUE else now0 - lastAwakeAt
+        if (WindowManager.awakeCountThisWindow == 0 &&
+            sinceWindow < BridgeContract.RT_AWAKE_AFTER_MS
+        ) {
+            return
+        }
+        if (WindowManager.awakeCountThisWindow > 0 &&
+            sinceAwake < BridgeContract.AWAKE_MIN_GAP_MS
+        ) {
+            return
+        }
+        val now = System.currentTimeMillis()
+        val sinceLast = now - lastAwakeAt
+        if (lastAwakeAt > 0L && sinceLast < BridgeContract.AWAKE_MIN_GAP_MS) {
+            if (awakeSkipLoggedAt != lastAwakeAt) {
+                awakeSkipLoggedAt = lastAwakeAt
+                EventLog.debug(
+                    "AWAKE",
+                    "跳过唤醒（$why）：距上次唤醒 ${sinceLast / 1000}s，" +
+                        "未满 ${BridgeContract.AWAKE_MIN_GAP_MS / 1000}s 地板",
+                )
+            }
+            return
+        }
+        WindowManager.markAwakeCalled()
+        lastAwakeAt = now
+        EventLog.info("AWAKE", "触发唤醒车端：$why")
+        WatchClient.awake(cred)
+    }
+
+    /** watch 客户端动作（remoteAwakeRequest；实现在 WatchRequest）。 */
     object WatchClient {
         fun awake(cred: Credential?) {
-            // remoteAwakeRequest（本窗最多 1 次，G-4+A7）；实现随 WatchRequest
-            EventLog.debug("AWAKE", "remoteAwakeRequest（实现随 WatchRequest 集成）")
+            val src = source
+            if (src == null) {
+                EventLog.warn("AWAKE", "数据源未注入，无法唤醒车端")
+                return
+            }
+            val ok = try {
+                src.awake(cred)
+            } catch (t: Throwable) {
+                false
+            }
+            if (!ok) EventLog.warn("AWAKE", "唤醒请求未成功（详见同刻 AWAKE / NET_TIMEOUT 日志）")
         }
     }
 }

@@ -59,8 +59,7 @@ object UnlockAwait {
             }
             // ② 回执迟迟不来 → 用门锁状态兜底（实测解锁后 2→1，约 4~5 s）
             val f = try {
-                WatchRequest.fetchFreshStatus(
-                    cred, BridgeContract.M2_STATUS_MAX_AGE_SEC, pollMs = 200L, maxTries = 2)
+                WatchRequest.fetchFreshStatus(cred, maxTries = 2)
             } catch (_: Throwable) {
                 null
             }
@@ -70,7 +69,12 @@ object UnlockAwait {
                     "STATUS",
                     "等待解锁：age=${age}s，doorLock=${f.doorLockFL}，vehicleState=${f.vehicleState}，powerGear=${f.powerGear}",
                 )
-                if (f.doorLockFL != null && f.doorLockFL != DOOR_LOCK_LOCKED) {
+                // ★ 2026-12-05：取帧层已不再按年龄重试，超龄帧也会交回来，**这里必须自己卡**。
+                //   否则一份 10 分钟前的 `doorLock=1` 会立刻被判成"本次解锁成功"，
+                //   后续上电就少了这道等待。30 s 依据见 BridgeContract 字段级帧龄表。
+                if (age <= BridgeContract.FRAME_MAX_AGE_LOCK_SEC &&
+                    f.doorLockFL != null && f.doorLockFL != DOOR_LOCK_LOCKED
+                ) {
                     return true
                 }
             }
@@ -78,6 +82,14 @@ object UnlockAwait {
             if (ReceiptSignal.receivedAfter(startTs)) {
                 EventLog.debug("STATUS", "解锁回执已到（code=${ReceiptSignal.lastCode}）")
                 return true
+            }
+            // 2026-12-05：取帧会话有 1.5 s 节流，命中节流时 fetchFreshStatus 会**立刻**返回
+            // 上一次的结论 —— 这里若不睡就会变成 8 s 的忙等（每轮打一行 STATUS）。
+            // 原实现靠"阻塞 1~2 s 的 fetch"自然限速，现在补上这个节奏。
+            try {
+                Thread.sleep(SIGNAL_POLL_MS)
+            } catch (_: InterruptedException) {
+                return false
             }
         }
         return false

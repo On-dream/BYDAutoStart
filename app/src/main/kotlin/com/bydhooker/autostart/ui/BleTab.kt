@@ -449,8 +449,9 @@ private fun BleScreenCard() {
             checked = SettingsState.bleNight,
             onCheckedChange = { XposedServiceGate.writeBleNight(it) },
             title = "夜间可用",
-            // 2026-11-27 用户定稿：一句话说清"做什么 + 代价"
-            summary = "22:00~6:00息屏时保持扫描，会增加夜间功耗",
+            // 2026-11-27 用户定稿；2026-12-05 两用户改口径：夜间不再区分亮/灭屏，一律不判
+            // 2026-12-05 14:27 用户给定最终文案（照抄，勿自行改写）
+            summary = "关闭时 22:00~6:00 BLE不工作。开启后整夜可用，会增加夜间功耗",
             enabled = on,
         )
         CardDivider()

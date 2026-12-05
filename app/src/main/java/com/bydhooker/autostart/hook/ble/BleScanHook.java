@@ -165,7 +165,9 @@ public final class BleScanHook implements XposedInterface.Hooker {
         //   · 人已经在阈值以上（马上要命中）⇒ 也没必要查，查完也来不及用；
         //   · 只有"感受到车、但还没到门口"这一段是预取的窗口 —— 走到门边时缓存已热。
         // 命中那一帧不预取：runFlow 会自己现场查。
-        if (v.getState() == BleHitDetector.State.IDLE && rssi < enter) {
+        // 5.0.9：`judge=false`（夜间未开夜间可用）时预取同样没意义 —— 这一帧不可能命中，
+        // 不该为了一个不会发生的解锁去发云端请求。
+        if (judge && v.getState() == BleHitDetector.State.IDLE && rssi < enter) {
             BleStatusCache.primeIfStale();
         }
 

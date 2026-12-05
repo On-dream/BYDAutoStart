@@ -65,9 +65,16 @@ object BleConfig {
     }
 
     /**
-     * 这一帧要不要参与判定。
+     * 这一帧要不要参与**进入判定**（解锁）。
      *
-     * 顺序：总开关/未绑定 → 亮屏（恒判）→ 夜间开关。
+     * 顺序：总开关/未绑定 → 夜间开关 → 亮屏/息屏（两者同权）。
+     *
+     * 【5.0.9 修：夜间开关必须挡在亮屏之前】此前第二行是 `if (screenOn) return true`，
+     * 于是「夜间可用」在亮屏时**完全失效** —— 夜里手机在手上亮一下、走到车边就解锁。
+     * 用户 2026-12-05 要求：没开夜间可用时，夜间**即使亮屏也不下发指令**。
+     *
+     * 注意「不判进入」≠「以为车走了」：[BleHitDetector.onFrame] 的 `judge=false`
+     * 仍照常记账存活性并做离开判定，所以状态机会正常复位、不会挂住。
      *
      * 【4.5.0 起息屏恒判】原先还有一个「息屏BLE解锁」开关（`bleScreenOff`），关着时息屏
      * 一律不判。用户 2026-12-01 拍板去掉它、默认开——理由：这个开关只影响"要不要判"，
@@ -75,10 +82,12 @@ object BleConfig {
      * 很难自诊断的故障。现在息屏侧唯一的开关是「夜间可用」。
      *
      * 夜间判定用「22:00–06:00」，与系统 `isAllowScan` 的口径一致（`docs/43` §3）。
+     *
+     * @param screenOn 只为对称保留（将来若再按屏态细分）；当前不影响返回值。
      */
+    @Suppress("UNUSED_PARAMETER")
     fun shouldJudge(screenOn: Boolean): Boolean {
         if (!armed()) return false
-        if (screenOn) return true
         if (isNight() && !ConfigStore.bleNight) return false
         return true
     }
