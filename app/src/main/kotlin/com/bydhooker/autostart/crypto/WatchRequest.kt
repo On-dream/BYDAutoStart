@@ -2,7 +2,6 @@ package com.bydhooker.autostart.crypto
 
 import com.bydhooker.autostart.bridge.BridgeContract
 import com.bydhooker.autostart.core.StatusPoller
-import com.bydhooker.autostart.core.StatusDump
 import com.bydhooker.autostart.core.Whitebox
 import com.bydhooker.autostart.core.EventLog
 import com.bydhooker.autostart.model.Credential
@@ -352,9 +351,8 @@ object WatchRequest {
     /**
      * vehicleRealTimeRequest → requestSerial（v3_verify_token.py:99 内层实测）。
      *
-     * 每个失败出口都调 [StatusDump.record]：该函数自己判「是否在模块 App 的手动抓取窗口内」，
-     * 被注入的进程（蓝牙 / 宿主 / tsmclient）调用时立即返回，不落盘、不探测目录。
-     * 原实现这些出口全是 `?: return null` —— 一行日志都没有，这正是 `docs/56` 排查时的盲区。
+     * 2026-12-05 15:0x：**去掉响应体落盘**（原 `StatusDump`）。这些出口回到静默返回，
+     * 排查靠同刻的 `NET_TIMEOUT` / `WHITEBOX_FAIL` / `STATUS` 行。
      */
     private fun rtRequest(cred: Credential): String? {
         val (inner, _, _) = buildInnerRaw(
@@ -365,34 +363,14 @@ object WatchRequest {
                 "tboxVersion" to (cred.tboxVersion ?: "3"),
             ),
             cred,
-        ) ?: run {
-            StatusDump.record("rtRequest-build", PATH_RT_REQ, 0, null, null, "-",
-                "内层报文构造失败（buildInnerRaw 返回 null）")
-            return null
-        }
+        ) ?: return null
         val st = System.currentTimeMillis().toString()
-        val payload = wrapAndEncrypt(inner, st) ?: run {
-            StatusDump.record("rtRequest-wrap", PATH_RT_REQ, 0, null, null, "-",
-                "外层加密/包装失败（wrapAndEncrypt 返回 null，看同刻 WHITEBOX_FAIL）")
-            return null
-        }
+        val payload = wrapAndEncrypt(inner, st) ?: return null
         val reqBody = InnerCipher.watchPyValue(listOf("request" to payload))
-        val res = post(PATH_RT_REQ, reqBody) ?: run {
-            StatusDump.record("rtRequest-net", PATH_RT_REQ, 0, null, null, "-",
-                "post 返回 null：网络异常/超时（看同刻 NET_TIMEOUT）")
-            return null
-        }
+        val res = post(PATH_RT_REQ, reqBody) ?: return null
         val (code, body) = res
-        if (code !in 200..299) {
-            StatusDump.record("rtRequest-http", PATH_RT_REQ, code, body, null, "-",
-                "HTTP 非 2xx")
-            return null
-        }
-        val json = decryptResponse(body) ?: run {
-            StatusDump.record("rtRequest-decrypt", PATH_RT_REQ, code, body, null, "-",
-                "响应解密失败（外层 so / 表）")
-            return null
-        }
+        if (code !in 200..299) return null
+        val json = decryptResponse(body) ?: return null
         var d: JSONObject = json
         val rd = json.optString("respondData", "")
         if (rd.isNotEmpty()) {
@@ -404,23 +382,15 @@ object WatchRequest {
             }
         }
         val s1 = d.optString("requestSerial", "")
-        if (s1.isNotEmpty()) {
-            StatusDump.record("rtRequest-ok", PATH_RT_REQ, code, body, d,
-                "requestSerial 有值（len=${s1.length}）", "取到 serial，继续 rtResult")
-            return s1
-        }
-        val s2 = d.optJSONObject("data")?.optString("requestSerial", "")?.ifEmpty { null }
-        StatusDump.record("rtRequest-noSerial", PATH_RT_REQ, code, body, d,
-            "requestSerial=${if (s2 == null) "null" else "len=${s2.length}"}",
-            "响应里没有 requestSerial（服务端拒绝/受理失败）")
-        return s2
+        if (s1.isNotEmpty()) return s1
+        return d.optJSONObject("data")?.optString("requestSerial", "")?.ifEmpty { null }
     }
 
     /**
      * vehicleRealTimeResult → 105 字段平铺 StatusFrame（v3_verify_token.py:105 内层实测）。
      *
-     * **成功也 dump**（仅模块 App 手动抓取窗口内）：要判定「服务端给的 `data` 里到底有没有
-     * `leftFrontDoor`」，只能看成功响应体 —— 这正是 `docs/56` 里 152 次全 null 无法定性的原因。
+     * 2026-12-05 15:0x：**去掉响应体落盘**（原 `StatusDump`）—— 按用户要求不再写
+     * `status-YYYYMMDD.log`，也不再有 `STATUS_DUMP` 行。
      */
     private fun rtResult(cred: Credential, serial: String): FetchOutcome {
         val (inner, _, _) = buildInnerRaw(
@@ -433,34 +403,14 @@ object WatchRequest {
                 "support" to "",
             ),
             cred,
-        ) ?: run {
-            StatusDump.record("rtResult-build", PATH_RT_RES, 0, null, null, "-",
-                "内层报文构造失败（buildInnerRaw 返回 null）")
-            return FetchOutcome.Failed("build")
-        }
+        ) ?: return FetchOutcome.Failed("build")
         val st = System.currentTimeMillis().toString()
-        val payload = wrapAndEncrypt(inner, st) ?: run {
-            StatusDump.record("rtResult-wrap", PATH_RT_RES, 0, null, null, "-",
-                "外层加密/包装失败（wrapAndEncrypt 返回 null）")
-            return FetchOutcome.Failed("wrap")
-        }
+        val payload = wrapAndEncrypt(inner, st) ?: return FetchOutcome.Failed("wrap")
         val reqBody = InnerCipher.watchPyValue(listOf("request" to payload))
-        val res = post(PATH_RT_RES, reqBody) ?: run {
-            StatusDump.record("rtResult-net", PATH_RT_RES, 0, null, null, "serial=$serial",
-                "post 返回 null：网络异常/超时")
-            return FetchOutcome.Failed("net")
-        }
+        val res = post(PATH_RT_RES, reqBody) ?: return FetchOutcome.Failed("net")
         val (code, body) = res
-        if (code !in 200..299) {
-            StatusDump.record("rtResult-http", PATH_RT_RES, code, body, null, "serial=$serial",
-                "HTTP 非 2xx")
-            return FetchOutcome.Failed("http")
-        }
-        val json = decryptResponse(body) ?: run {
-            StatusDump.record("rtResult-decrypt", PATH_RT_RES, code, body, null, "serial=$serial",
-                "响应解密失败（外层 so / 表）")
-            return FetchOutcome.Failed("decrypt")
-        }
+        if (code !in 200..299) return FetchOutcome.Failed("http")
+        val json = decryptResponse(body) ?: return FetchOutcome.Failed("decrypt")
         var d: JSONObject = json
         val rd = json.optString("respondData", "")
         if (rd.isNotEmpty()) {
@@ -481,9 +431,6 @@ object WatchRequest {
         val bizCode = dd.optString("code", "")
         if (bizCode.isNotEmpty() && bizCode != "0") {
             val msg = dd.optString("message", "")
-            StatusDump.record("rtResult-bizcode", PATH_RT_RES, code, body, dd,
-                "code=$bizCode message=$msg serial=$serial",
-                "服务端返回业务错误信封（无车况字段），不造帧")
             // ★ 2026-12-05（B-④）：224 = 请求被云端拒绝（网络繁忙/频次），2 同理。
             //   官方源码注释：这两个码继续轮询零意义，**必须如实上抛**。
             //   旧实现把它们混进"普通失败"，日志里只看到"暂无数据"，无从排查。
@@ -513,20 +460,6 @@ object WatchRequest {
         )
         val allNull = frame.leftFrontDoor == null && frame.powerGear == null &&
             frame.doorLockFL == null && frame.vehicleState == null && frame.speedKmh == null
-        StatusDump.record(
-            kind = when {
-                allNull -> "rtResult-empty"
-                frame.timeSec <= 0 -> "rtResult-ts0"
-                else -> "rtResult-ok"
-            },
-            path = PATH_RT_RES,
-            http = code,
-            raw = body,
-            decoded = d,
-            parsed = describeFrame(frame, dd, timeRaw),
-            note = if (allNull) "data 里门/锁/上电/车速全为 null（服务端未给字段）"
-            else "已解析出帧",
-        )
         // ★ 2026-12-05（B-③）：`code=0` 但 data 是空对象 —— 官方称之为「空壳」
         //   （114 字段全 0、onlineState=-1、时间戳 1970）。它不是帧，是"还没有数据"。
         //   旧实现把它当帧返回，于是消费侧判成"时间戳不可信 → 整帧丢弃"，日志和真故障混在一起。
@@ -564,24 +497,6 @@ object WatchRequest {
                 "connectState=-1 但 onlineStatus=${onlineState ?: "未上报"}：仅蓝牙链路未连，不断言车机离线",
             )
         }
-    }
-
-    /**
-     * 帧字段摘要（dump 用）：谁有值、谁缺、`time` 是否为 0/缺失。
-     *
-     * `dataKeys=` 是解密后 `data` 对象的字段数 —— 它为 0 就说明服务端给了空对象，
-     * 与「给了对象但没这几个字段」是两种不同的故障。
-     */
-    private fun describeFrame(f: StatusFrame, dd: JSONObject, timeRaw: Any?): String {
-        val timeTxt = when {
-            timeRaw == null -> "time缺失(已置0→按垃圾帧丢弃)"
-            f.timeSec <= 0 -> "time=$timeRaw(≤0)"
-            else -> "time=${f.timeSec}"
-        }
-        return "$timeTxt leftFrontDoor=${f.leftFrontDoor ?: "null"} " +
-            "doorLockFL=${f.doorLockFL ?: "null"} powerGear=${f.powerGear ?: "null"} " +
-            "vehicleState=${f.vehicleState ?: "null"} speed=${f.speedKmh ?: "null"} " +
-            "dataKeys=${dd.length()}"
     }
 
     /**

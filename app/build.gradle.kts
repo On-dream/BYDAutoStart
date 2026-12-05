@@ -248,6 +248,9 @@ android {
         //   不下发解锁（离开判定与存活性记账照旧，状态机不会因此挂住）。
         //   顺带：`judge=false` 的帧不再预取车况（这一帧不可能命中，别为不存在的解锁发请求）。
         //   文案同步：BLE 页「夜间可用」摘要 + BLE 说明页 §3。
+        // 5.0.9 追加（15:0x，版本号不变）：**去掉 5.0.1 的车况响应体落盘**（用户要求）——
+        //   删 `core/StatusDump.kt`，`WatchRequest.rtRequest/rtResult` 的 record 调用全部移除
+        //   （失败出口回到静默 `return null`），`VehicleStatus` 去掉 arm/disarm 与 STATUS_DUMP 行。
         versionCode = 509
         versionName = "5.0.9"
 

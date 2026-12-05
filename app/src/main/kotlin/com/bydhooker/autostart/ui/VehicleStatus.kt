@@ -212,25 +212,14 @@ private fun runVehicleStatusQuery() {
                 SettingsState.diagMessage = "凭据未就绪，请重新授权"
                 return@Thread
             }
-            // 开启「响应体落盘」：只有**模块 App 自身进程** + 本次点击的抓取窗口内才写
-            // （被注入的蓝牙/宿主/tsmclient 进程调用 `StatusDump.record` 会立即返回）。
-            // fetch 内部每步（rtRequest / rtResult 的每个失败出口 + 成功帧）各记一条。
-            val outcome = try {
-                com.bydhooker.autostart.core.StatusDump.arm()
-                // 2026-12-05：改走 pollStatus（一次触发 + 同 serial 轮询），并先清会话 ——
-                // 手动点击必须是**新触发**，不能让用户拿到 10 s 内的旧号；同时拿得到"为什么没有"。
-                com.bydhooker.autostart.crypto.WatchRequest.resetRtSession()
-                com.bydhooker.autostart.crypto.WatchRequest.pollStatus(
-                    cred, maxTries = 3, retryGapMs = 1_200L, force = true,
-                )
-            } finally {
-                com.bydhooker.autostart.core.StatusDump.disarm()
-            }
+            // 2026-12-05：改走 pollStatus（一次触发 + 同 serial 轮询），并先清会话 ——
+            // 手动点击必须是**新触发**，不能让用户拿到 10 s 内的旧号；同时拿得到"为什么没有"。
+            // 15:0x：响应体落盘（StatusDump）已按用户要求去掉，这里不再 arm/disarm。
+            com.bydhooker.autostart.crypto.WatchRequest.resetRtSession()
+            val outcome = com.bydhooker.autostart.crypto.WatchRequest.pollStatus(
+                cred, maxTries = 3, retryGapMs = 1_200L, force = true,
+            )
             val f = (outcome as? com.bydhooker.autostart.model.FetchOutcome.Frame)?.frame
-            // 无论成败都回显落点 —— 失败时这份 dump 才是唯一线索
-            com.bydhooker.autostart.core.StatusDump.currentFile()?.let {
-                com.bydhooker.autostart.core.EventLog.info("STATUS_DUMP", "车况响应体已落盘：$it")
-            }
             if (f == null) {
                 // 2026-12-05：区分「云端暂无数据」与「真失败」—— 旧版一律说"网络或服务端失败"，
                 // 而 12-03 之后 `code=29 暂无车况数据` 是常态（车机还没推上来），不是故障。
