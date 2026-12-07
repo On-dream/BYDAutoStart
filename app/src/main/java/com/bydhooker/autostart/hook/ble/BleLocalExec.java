@@ -9,6 +9,7 @@ import com.bydhooker.autostart.core.CredentialVault;
 import com.bydhooker.autostart.core.EventLog;
 import com.bydhooker.autostart.core.M2Runner;
 import com.bydhooker.autostart.core.UnlockAwait;
+import com.bydhooker.autostart.core.WakeGate;
 import com.bydhooker.autostart.core.WindowManager;
 import com.bydhooker.autostart.core.Whitebox;
 import com.bydhooker.autostart.crypto.WatchRequest;
@@ -58,6 +59,15 @@ public final class BleLocalExec {
 
     /** 一次只允许一条下发流程在跑（扫描回调可能连发几帧）。 */
     private static final AtomicBoolean IN_FLIGHT = new AtomicBoolean(false);
+
+    /**
+     * 下电观察窗的两个"放弃"返回值（5.0.23，`docs/79 §3.3`）。
+     *
+     * 取 100/101 是为了与 `BleStatusCache.SPEED_*`（0/1/2）共用同一个 int 返回通道，
+     * 调用方不用再包一层结果对象 —— 这三种车速值本来就是要透传给后面流程的。
+     */
+    private static final int WINDOW_ABORT_ENTER = 100;
+    private static final int WINDOW_ABORT_CONNECTED = 101;
 
     /**
      * 车况复核专用线程（4.8.1）。
@@ -226,6 +236,7 @@ public final class BleLocalExec {
     private static boolean logCfgIfChanged(String src, long rev) {
         String sig = ConfigStore.INSTANCE.getBleEnabled()
                 + "|boost=" + ConfigStore.INSTANCE.getBleBoost()
+                + "|pgCheck=" + ConfigStore.INSTANCE.getBleUnlockPowerCheck()
                 + "|pkt=" + ConfigStore.INSTANCE.getBlePocket()
                 + "|night=" + ConfigStore.INSTANCE.getBleNight()
                 + "|enter=" + ConfigStore.INSTANCE.getBleScreenThreshold()
@@ -370,6 +381,7 @@ public final class BleLocalExec {
                 (sReady ? "就绪" : "未就绪，命中后只记日志不下发")
                         + "|cred=" + cred + "|so=" + so + "|src=" + src
                         + "|bleEnabled=" + ConfigStore.INSTANCE.getBleEnabled()
+                        + "|pgCheck=" + ConfigStore.INSTANCE.getBleUnlockPowerCheck()
                         + "|pocket=" + ConfigStore.INSTANCE.getBlePocket()
                         + "|night=" + ConfigStore.INSTANCE.getBleNight()
                         + "|autoLock=" + ConfigStore.INSTANCE.getBleAutoLock()
@@ -507,6 +519,108 @@ public final class BleLocalExec {
     }
 
     /**
+     * **落锁下电观察窗**（5.0.23，`docs/79 §3.3`）—— 「落锁下电」打开、且车机蓝牙仍连接时走这里。
+     *
+     * 【用户口径（2026-12-07）】
+     *  · 计 5 s；窗口开启**同时**打唤醒取车况（把等待变成有用延迟）；
+     *  · 5 s 内 BT 断开 ⇒ 用取到的车况当判据（不直接下发）；
+     *  · 5 s 到点仍连接 ⇒ 撤销本次，保持已解锁；
+     *  · 窗口内**可以看 RSSI**：出现 `rssi ≥ enter` 的帧（人回到车边）⇒ 放弃本次；
+     *  · 5 s 到点车况还没回 ⇒ 继续等到 12 s（`WAKE_AWAIT_MS`）上限，仍无 ⇒ 按"未知"走。
+     *
+     * 【为什么"取不到车况就按未知"】用户拍板：未知 = 落锁但不下发 `CLOSEAIR`
+     * （`docs/67 U4` 同向）。实测取帧失败率很高（12-07 那天 16 次失败 / 15 次 `time=0`），
+     * 所以"锁了没下电"会常见 —— 通知链路已用 `FK_POWER_SKIPPED` 如实告知，不谎报。
+     *
+     * 【为什么要把唤醒丢到独立线程】窗口期间要同时盯两件事（BT 状态、强帧），
+     * 而 `wakeAndAwait` 是阻塞的（最长 12 s）。分开后窗口循环只需每 300 ms 读两个 volatile。
+     *
+     * @return `SPEED_STILL` / `SPEED_MOVING` / `SPEED_UNKNOWN`，或
+     *         {@link #WINDOW_ABORT_ENTER} / {@link #WINDOW_ABORT_CONNECTED}
+     */
+    private static int carBtWindow(final com.bydhooker.autostart.model.Credential cred) {
+        final long t0 = System.currentTimeMillis();
+        final long tWin = t0 + BridgeContract.BLE_CARBT_WINDOW_MS;
+        final long tWake = t0 + BridgeContract.WAKE_AWAIT_MS;
+        final java.util.concurrent.atomic.AtomicInteger box =
+                new java.util.concurrent.atomic.AtomicInteger(BleStatusCache.SPEED_UNKNOWN);
+
+        Thread wake = new Thread(() -> {
+            try {
+                box.set(BleStatusCache.wakeAndAwait(
+                        cred, BridgeContract.WAKE_AWAIT_MS, "落锁下电观察窗"));
+            } catch (Throwable t) {
+                EventLog.INSTANCE.debug("BLE_CARBT_WINDOW",
+                        "窗口内取车况异常：" + t.getClass().getSimpleName());
+            }
+        }, "BYDHK-BLE-WINWAKE");
+        wake.setDaemon(true);
+        boolean wakeStarted = false;
+        try {
+            wake.start();
+            wakeStarted = true;
+        } catch (Throwable t) {
+            EventLog.INSTANCE.debug("BLE_CARBT_WINDOW",
+                    "唤醒线程起不来，改为窗口结束后同步取：" + t.getClass().getSimpleName());
+        }
+
+        EventLog.INSTANCE.info("BLE_CARBT_WINDOW",
+                "车机蓝牙仍连接（" + BleCarBt.configuredMac() + "）→ 起 5 s 观察窗，同时唤醒取车况");
+
+        boolean btGone = false;
+        while (System.currentTimeMillis() < tWin) {
+            if (strongFrameSince(t0)) return WINDOW_ABORT_ENTER;
+            if (BleCarBt.state() == BleCarBt.DISCONNECTED) {
+                btGone = true;
+                break;
+            }
+            try {
+                Thread.sleep(300L);
+            } catch (InterruptedException e) {
+                break;
+            }
+        }
+        if (strongFrameSince(t0)) return WINDOW_ABORT_ENTER;
+
+        if (!btGone) {
+            // 到点仍连（含 BT 查询一直 UNKNOWN）⇒ 撤销。UNKNOWN 按"仍连"处理：
+            // 宁可这次不锁，也不在没有把握时锁门（用户已接受"漏锁优于误下电"的方向）。
+            return WINDOW_ABORT_CONNECTED;
+        }
+
+        // BT 已断 ⇒ 等车况到 12 s 上限（从唤醒发出那一刻起算，不是"5 s 之后再等 12 s"）
+        final long left = tWake - System.currentTimeMillis();
+        if (wakeStarted) {
+            if (left > 0L) {
+                try {
+                    wake.join(left);
+                } catch (InterruptedException ignored) {
+                }
+            }
+        } else {
+            // 线程起不来（极端情况）：退化成同步取，仍然遵守同一预算
+            box.set(BleStatusCache.wakeAndAwait(
+                    cred, Math.max(1_000L, left), "落锁下电观察窗（同步）"));
+        }
+        final int v = box.get();
+        EventLog.INSTANCE.info("BLE_CARBT_WINDOW",
+                "车机蓝牙已断开 → 按车况判：" + (v == BleStatusCache.SPEED_STILL ? "静止"
+                        : v == BleStatusCache.SPEED_MOVING ? "行驶中" : "未知")
+                        + "（窗口共 " + (System.currentTimeMillis() - t0) + "ms）");
+        return v;
+    }
+
+    /** 窗口内是否出现过 `rssi ≥ enter` 的帧（"人回到车边"）。 */
+    private static boolean strongFrameSince(long sinceTs) {
+        try {
+            return com.bydhooker.autostart.core.BleHitDetector.INSTANCE
+                    .lastStrongFrameTs() >= sinceTs;
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    /**
      * 落锁流程：`LOCKDOOR` →（可选）隔 1.5 s `CLOSEAIR`。
      *
      * 【时序口径（4.3.2 用户拍板）】1.5 s 从**落锁指令发出的那一刻**起算，
@@ -539,15 +653,54 @@ public final class BleLocalExec {
             return;
         }
 
-        // ⓪ 车速校验（4.6.0，同解锁）：行驶中不发落锁
+        // ⓪ 车机蓝牙闸门（5.0.23，`docs/79 §3.2 / §3.3`）
         //
-        // 【这一层其实是冗余保险】车速 > 2 说明人在车里开着车，帧一直在来，
-        // 18 s 空闲计时根本不会触发。它真正起作用的场景只有"夜间停扫/扫描被中断"这类异常。
-        // 未知（查不到）时按用户口径**仍然落锁**，但下电不发（见下）。
-        long gateNow = System.currentTimeMillis();
-        int speedVerdict = BleStatusCache.cachedVerdict(gateNow);
-        if (speedVerdict == BleStatusCache.SPEED_UNKNOWN) {
-            speedVerdict = BleStatusCache.fetchVerdict(cred, "落锁前");
+        // 【两档行为不同，因为风险不对称】
+        //   · 落锁下电**关**：车机仍通电时锁门没有任何收益（人可能还在车里），直接不锁；
+        //   · 落锁下电**开**：给了 5 s 观察窗 —— 窗口内 BT 断开才继续，且仍要用车况判，
+        //     不直接下发（用户 2026-12-07 修订口径）。
+        // 【为什么先于车速校验】BT 已连 ⇒ 车机在通电，这一趟要么不锁、要么要窗口，
+        // 12 s 唤醒要么白等、要么正好塞进窗口里并行做（省掉串行等待）。
+        final boolean powerCfg = ConfigStore.INSTANCE.getBleAutoLockPowerOff();
+        final int carBt = BleCarBt.state();
+        int speedVerdict;
+
+        if (carBt == BleCarBt.CONNECTED && !powerCfg) {
+            EventLog.INSTANCE.warn("BLE_CARBT_SKIP",
+                    "车机蓝牙仍连接（" + BleCarBt.configuredMac() + "）→ 视为车仍在上电，"
+                            + "本次不落锁（落锁下电关闭档）|" + why);
+            // 释放"本会话已尝试"：人真走开时还要能锁（状态机保持 TRIGGERED，
+            // 帧一直在 ⇒ onFrameSeen 会续 18 s 计时；帧断了 ⇒ 到点复核 gap ⇒ 再 fire）
+            BleAutoLock.onLockBlocked();
+            return;
+        }
+
+        if (carBt == BleCarBt.CONNECTED) {
+            final int w = carBtWindow(cred);
+            if (w == WINDOW_ABORT_ENTER) {
+                EventLog.INSTANCE.info("BLE_CARBT_WINDOW",
+                        "5 s 观察窗内出现 rssi ≥ enter 的帧（人回到车边）→ 放弃本次落锁/下电|" + why);
+                BleAutoLock.onLockBlocked();
+                return;
+            }
+            if (w == WINDOW_ABORT_CONNECTED) {
+                EventLog.INSTANCE.warn("BLE_CARBT_WINDOW",
+                        "5 s 观察窗结束车机蓝牙仍连接 → 放弃本次落锁/下电，保持已解锁|" + why);
+                BleAutoLock.onLockBlocked();
+                return;
+            }
+            speedVerdict = w;
+        } else {
+            // ⓪ 车速门禁（**2026-12-06 按 docs/67 §4.1 ②**：先打一发唤醒，再取一帧判车速）
+            //
+            // 【这一层其实是冗余保险】车速 > 2 说明人在车里开着车，帧一直在来，
+            // 18 s 空闲计时根本不会触发。它真正起作用的场景只有"夜间停扫/扫描被中断"这类异常。
+            // 未知（查不到）时按用户口径：**落锁放行、下电拒绝**（docs/67 §7）。
+            //
+            // 【代价（用户已知悉）】没有可用车况时这一发唤醒要等满
+            // WAKE_AWAIT_MS（12 s），所以**落锁会晚约 12 s** —— 换来的是"不因为查不到就不锁车"。
+            speedVerdict = BleStatusCache.wakeAndAwait(
+                    cred, BridgeContract.WAKE_AWAIT_MS, "落锁前");
         }
         if (speedVerdict == BleStatusCache.SPEED_MOVING) {
             EventLog.INSTANCE.warn("BLE_AUTOLOCK",
@@ -565,7 +718,45 @@ public final class BleLocalExec {
 
         // 用户开了「落锁下电」但这一趟没下发：要单独告知（docs/53 §7 第 7 行），
         // 否则用户以为下了电、实际只锁了车。放在这里算，是因为后面两处都要用。
-        final boolean powerCfg = ConfigStore.INSTANCE.getBleAutoLockPowerOff();
+        // 5.0.23：`powerCfg` 已上移到车机蓝牙闸门之前（那一步要按档位走不同分支）。
+
+        // ⓪b 落锁前 pg 门禁（2026-12-07 用户要求）：**落锁下电关闭时**只有下电状态才锁车。
+        //
+        // 【为什么只在关着落锁下电时生效】开着落锁下电时，落锁后面紧跟着 `CLOSEAIR`，
+        // 那一刻如果车还上电着，本来就是要把它下电（用户明确要这个动作）；而关着下电时
+        // "车上电着却锁门"没有任何收益 —— 人可能还在车里，锁上门只会让人尴尬地
+        // 去按车内解锁键，还容易被误当成"车自己锁了"。
+        //
+        // 【上电 ⇒ 不锁车、**不切换状态机**、留一条通知】：
+        //   · 不调 `BleHitDetector.onLocked()`（那是"落完锁"的收尾，会把状态复位成 IDLE）；
+        //   · 释放 `BleAutoLock` 的"本会话已尝试"，否则这一趟之后再也不会尝试落锁；
+        //   · 通知文案见 `IslandEvent.TYPE_LOCK_SKIP_POWERED`。
+        // 【pg 未知 ⇒ 放行】（`docs/67` U4：未知时落锁放行）—— 否则一次取不到车况就
+        // 整夜不锁车，风险比误锁大得多。
+        if (!powerCfg) {
+            final int pg = BleStatusCache.lastPowerGear();
+            if (pg == 3) {
+                EventLog.INSTANCE.warn("BLE_AUTOLOCK",
+                        "车辆仍是上电状态（powerGear=3）→ 本次不落锁，状态机保持已解锁|"
+                                + why);
+                try {
+                    com.bydhooker.autostart.island.IslandReporter.report(
+                            com.bydhooker.autostart.island.IslandEvent.TYPE_LOCK_SKIP_POWERED,
+                            System.currentTimeMillis(), 0L, "ble", 0L);
+                    EventLog.INSTANCE.info("BLE_NOTIFY",
+                            "LOCK_SKIP_POWERED|powerGear=3|why=" + why);
+                } catch (Throwable t) {
+                    EventLog.INSTANCE.debug("BLE_NOTIFY",
+                            "未落锁通知发送失败：" + t.getClass().getSimpleName());
+                }
+                BleAutoLock.onLockBlocked();
+                return;
+            }
+            EventLog.INSTANCE.info("BLE_AUTOLOCK", pg < 0
+                    ? "落锁前 powerGear 未知 → 按 U4 放行落锁"
+                    : "落锁前 powerGear=" + pg + "（非上电）→ 放行落锁");
+        }
+
         final boolean powerRequested = powerCfg && speedStill;
 
         // 岛「正在落锁 / 正在落锁下电」（4.9.0）：放在车速闸门之后 ——
@@ -692,9 +883,18 @@ public final class BleLocalExec {
         int rounds = 0;
         boolean lockOk = false;
         boolean powerOk = !wantPowerOff;
+        // 5.0.18（docs/67 §4 / U1）：命令后 +5 s 补一发唤醒 —— **兜底，不是首催**。
+        // 前 5 s 复核基本全是 null / code=29（docs/65 §7：命令后首帧 3~10 s 才上来），
+        // 所以复核必须下发即开跑，唤醒只负责在"手里一直没数据"时补一脚。
+        boolean woke = false;
 
         while (true) {
             rounds++;
+            if (!woke && System.currentTimeMillis() - t0 >= BridgeContract.WAKE_LOCK_VERIFY_MS) {
+                woke = true;
+                WakeGate.INSTANCE.awake(cred, "落锁/下电复核兜底（命令后 "
+                        + (BridgeContract.WAKE_LOCK_VERIFY_MS / 1000) + "s）");
+            }
             com.bydhooker.autostart.model.StatusFrame f = null;
             try {
                 f = WatchRequest.INSTANCE.fetchFreshStatus(cred, 2, 800L, 2500L);
@@ -836,33 +1036,99 @@ public final class BleLocalExec {
             return;
         }
 
-        // ⓪ 车速校验（4.6.0 起**默认常开**，开关已删）：只有静止才允许下发
+        // ⓪ 车机蓝牙闸门（5.0.23，`docs/79 §3.1`）
+        //
+        // 【只在「解锁校验车况」打开时生效】用户口径：开关关着 = 完全不做修改。
+        // 【为什么放在车速校验**之前**】已连接 ⇒ 车机在通电 ⇒ 大概率上电/在行驶，
+        // 这一趟无论如何都不该解锁；因此可以直接跳过"唤醒 + 等 12 s 车况"（用户明确要求
+        // "不需要获取车况来判断"），红绿灯等灯时那段 12 s 是最容易取不到帧的时段。
+        // 【为什么不担心"车没上电却连着"】那种情况车不会动，跳过车速校验不会放过危险场景；
+        // 代价是可能"不解锁"（用户已知悉并接受，`docs/79` 决策 3）。
+        if (ConfigStore.INSTANCE.getBleUnlockPowerCheck() && BleCarBt.connected()) {
+            EventLog.INSTANCE.warn("BLE_CARBT_SKIP",
+                    "车机蓝牙仍连接（" + BleCarBt.configuredMac() + "）→ 视为车仍在上电，"
+                            + "本次不解锁（跳过车况校验）；状态机推进 TRIGGERED");
+            try {
+                com.bydhooker.autostart.core.BleHitDetector.INSTANCE
+                        .onUnlockDeclined(System.currentTimeMillis());
+            } catch (Throwable ignored) {
+            }
+            // 会话照留（与 pg 拦下同口径）：车停着上电、人靠近被拦，人真走开后仍要能落锁
+            BleAutoLock.onUnlockWithheld();
+            return;
+        }
+
+        // ⓪ 车速校验（**2026-12-06 按 docs/67 段二重写**）
         //
         // 【判据】speed <= 2 km/h 视为静止（与车控 App `CarStateGate` 同字段同阈值）。
-        // 车速 > 2 说明人在开车，这时解锁既多余又可能危险 → 拒绝。
+        // 用户 2026-12-06 明确：**车速判据只看车速，不看 powerGear**（docs/67 §5.1）。
+        // ⚠️ 2026-12-07 起本层之上多了**可选**的 pg 校验（见下面 ⓪b 与
+        //    `BridgeContract.KEY_BLE_UNLOCK_POWER_CHECK`）：它是独立的第二个闸门，
+        //    不是把 pg 塞进车速判据 —— 车速判据本身仍然只看 speed。
+        // 车速 > 2 说明人在开车，这时解锁既多余又可能危险 → 放弃本次（D5，不原地等归零）。
         //
-        // 【延迟怎么不炸】查一帧车况是真实 HTTP 往返（0.2~2.5 s）。扫描侧已经在
-        // "人还在走近"时预取过一份基线（`BleStatusCache.primeIfStale`）：
-        //   · 缓存可用且静止 ⇒ 直接放行，**零额外延迟**；
-        //   · 缓存可用但行驶中 ⇒ 直接拒绝（不复查：快变量，再查还可能变，宁可少发）；
-        //   · 缓存不可用（超龄/字段缺）⇒ 现场查一次再判。
-        //
-        // 【未知怎么处理】用户 2026-12-01 拍板：**解锁放行**。宁可多解一次，
-        // 也不能因为地库没网把人挡在车外。
-        long gateNow = System.currentTimeMillis();
-        int speedVerdict = BleStatusCache.cachedVerdict(gateNow);
-        if (speedVerdict == BleStatusCache.SPEED_UNKNOWN) {
-            speedVerdict = BleStatusCache.fetchVerdict(cred, "命中无可用基线");
+        // 【两步，不看数据龄】
+        //   · 有基线（预热拿到、且没被消费过）⇒ 直接判，**零额外延迟**；
+        //   · 没有/已消费 ⇒ **打一发唤醒**，再等一帧新的（≤ WAKE_AWAIT_MS = 12 s）。
+        //     实测唤醒后首帧要 3~10 s 才上来（docs/65 §7），所以这 12 s 是必要的；
+        //     等不到 ⇒ 车速未知 ⇒ **放行**（D4/U4：没网也要能进车）。
+        int speedVerdict = BleStatusCache.baselineVerdict();
+        final boolean fromBaseline = speedVerdict != BleStatusCache.SPEED_UNKNOWN;
+        if (!fromBaseline) {
+            EventLog.INSTANCE.info("BLE_SPEED_CHECK", "命中时无可用基线 → 唤醒后等一帧判车速");
+            speedVerdict = BleStatusCache.wakeAndAwait(
+                    cred, BridgeContract.WAKE_AWAIT_MS, "解锁前");
         }
         if (speedVerdict == BleStatusCache.SPEED_MOVING) {
             EventLog.INSTANCE.info("BLE_SKIP",
                     "车辆行驶中（speed > " + BridgeContract.BLE_SPEED_LIMIT_KMH
-                            + " km/h）→ 本次不解锁");
+                            + " km/h）→ 本次不解锁（基线未消费，留给下一次）");
             return;
         }
         EventLog.INSTANCE.info("BLE_SPEED_CHECK", speedVerdict == BleStatusCache.SPEED_STILL
-                ? "静止 → 继续解锁"
-                : "速度未知（查不到）→ 按用户口径放行");
+                ? (fromBaseline ? "静止（用预热基线，零延迟）→ 继续解锁"
+                                : "静止（唤醒后取到新帧）→ 继续解锁")
+                : "速度未知（12 s 内没取到可用车况）→ 按用户口径放行");
+
+        // ⓪b 解锁校验车况（2026-12-07 用户要求：「优化解锁体验」下面的开关）
+        //
+        // 【判据】`powerGear == 3`（= 已上电，全项目唯一实测确认的值）⇒ **不解锁**。
+        // 车速校验拦的是"车在动"，这一层拦的是"车已上电但静止"（人还坐在车里、
+        // 或车在原地通电），那种时候再发一次解锁既多余、又可能和官方 App/钥匙正在
+        // 做的操作打架。取不到 pg 时按 `docs/67` U4 的老口径**放行**（进不了车更糟）。
+        //
+        // 【为什么要推进状态机】见 `BleHitDetector.onUnlockDeclined`：不推进的话，
+        // 每一帧达标都会重走一遍"唤醒 + 等 12 s"，纯耗流量。
+        if (ConfigStore.INSTANCE.getBleUnlockPowerCheck()) {
+            final int pg = BleStatusCache.lastPowerGear();
+            if (pg == 3) {
+                EventLog.INSTANCE.warn("BLE_POWERED_SKIP",
+                        "车辆已上电（powerGear=3）→ 本次不解锁；状态机推进到 TRIGGERED，"
+                                + "不再逐帧重试");
+                try {
+                    com.bydhooker.autostart.core.BleHitDetector.INSTANCE
+                            .onUnlockDeclined(System.currentTimeMillis());
+                } catch (Throwable ignored) {
+                }
+                // 【会话保留，不 reset】（2026-12-07 用户拍板改口径）
+                //
+                // 早先这里是 `BleAutoLock.reset()`：理由是"没解锁 ⇒ 不该去锁一台没解过的车"。
+                // 但那会带来一个更糟的缺口 —— 用户把车停着上电（人在车里充气/听歌/等孩子），
+                // 靠近命中被 pg 拦下后**本会话永久失去落锁能力**，人真下车走了也不锁，
+                // 车就那样通电过夜。所以改为：**命中即算开启了本会话**，落锁照常允许，
+                // 到落锁那一刻再由落锁侧的 pg 门禁复核（见 runLockFlow ⓪b：落锁下电关着时
+                // 上电不锁车、只留通知；开着时锁车 + 下电，正是这种场景想要的）。
+                //
+                // 用 `onUnlockWithheld` 而不是什么都不做：它顺手复位 `sAttempted`
+                // （本会话此前若已尝试过落锁被挡，得让它还能再试），且**不后移**
+                // `sUnlockedAtMs`（抑制窗口起点由 BleScanHook 命中那一刻定，别被 12 s 唤醒拖后）。
+                BleAutoLock.onUnlockWithheld();
+                return;
+            }
+            EventLog.INSTANCE.info("BLE_POWER_CHECK", pg < 0
+                    ? "解锁校验车况：powerGear 未知 → 按 U4 放行解锁"
+                    : "解锁校验车况：powerGear=" + pg + "（非上电）→ 放行解锁");
+        }
 
         // ① 解锁（BLE 触发的本质动作，必须我们自己发）
         boolean autoPower = ConfigStore.INSTANCE.getBleAutoPower();
@@ -891,6 +1157,9 @@ public final class BleLocalExec {
             return;
         }
         EventLog.INSTANCE.info("BLE_SEND_OK", "解锁已下发（BLE 接近）");
+        // D2：基线**在真下发成功之后**才算用掉。上面 "行驶中→return" 的分支不消费，
+        // 所以人再贴近一次还能拿同一帧判 —— 那帧并没有被"用在放行"上。
+        BleStatusCache.consumeBaseline();
 
         // ② 自动上电（可选）：这里只"接着走"，上电由既有 M1/M2 链负责
         if (!autoPower) {
@@ -916,8 +1185,13 @@ public final class BleLocalExec {
                 EventLog.INSTANCE.info("BLE_POWER", "按「解锁上电」立即上电（M2）");
                 M2Runner.INSTANCE.onUnlock(event);
             } else {
-                EventLog.INSTANCE.info("BLE_POWER", "按「开门上电」开窗等待拉门（M1）");
-                WindowManager.INSTANCE.onUnlock(event);
+                EventLog.INSTANCE.info("BLE_POWER", "按「开门上电」开窗等待拉门（M1，"
+                        + "开窗期每 " + (BridgeContract.WAKE_CADENCE_PERIOD_MS / 1000)
+                        + "s 打一发唤醒）");
+                // 2026-12-08 用户拍板：四条链（App / NFC / 三击 / BLE）的开门上电统一带唤醒节拍，
+                // 旧口径「只有 BLE 带」已作废 —— 见 `WindowManager.onUnlock` 的 wakeCadenceMs 注释。
+                // 这里保留显式传参，是为了让 BLE 这条链的调用点自解释。
+                WindowManager.INSTANCE.onUnlock(event, BridgeContract.WAKE_CADENCE_PERIOD_MS);
             }
         } catch (Throwable t) {
             EventLog.INSTANCE.error("BLE_POWER", "上电链异常：" + t.getClass().getSimpleName());

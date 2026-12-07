@@ -89,6 +89,26 @@ object BridgeContract {
     // 判据也从"是否上电"改成"车速 ≤ BLE_SPEED_LIMIT_KMH"（用户 2026-12-01 拍板）。
 
     /**
+     * 解锁校验车况（2026-12-07）：解锁前在车速校验之外再看一眼 `powerGear`。
+     *
+     * 【为什么加】车速校验拦的是"车在动"，拦不住"车已上电但静止"（人坐在车里、
+     * 或车在原地通电怠速）。那种状态下靠近车边再发一次解锁，既多余又可能与
+     * 官方 App/钥匙正在做的操作打架。打开本开关 ⇒ **只有下电状态才解锁**。
+     *
+     * 【判据】`powerGear == 3`（= 已上电，全项目唯一实测确认的值）⇒ 不解锁；
+     * 取不到 / 非 3 一律放行（与 `docs/67` U4「未知时解锁放行」同口径）。
+     * 被拦下时**把状态机推进到 TRIGGERED**（`BleHitDetector.onUnlockDeclined`），
+     * 否则同一帧持续达标会每 30 s 反复走一遍"唤醒 + 等 12 s"，白耗流量与电。
+     * **落锁会话照留**（`BleAutoLock.onUnlockWithheld`，2026-12-07 用户拍板）：
+     * 被拦只是"这次不解锁"，不是"这趟不落锁"—— 人走开后照常按离车判定落锁，
+     * 锁不锁再由落锁侧的 pg 门禁当场复核。
+     *
+     * 默认 **false**：与既有行为一致（只做车速校验）。
+     */
+    const val KEY_BLE_UNLOCK_POWER_CHECK = "bleUnlockPowerCheck"
+    const val DEF_BLE_UNLOCK_POWER_CHECK = false
+
+    /**
      * 静止判据：车速 **≤ 2 km/h** 视为静止，才允许下发解锁 / 落锁 / 下电。
      *
      * 【为什么是 2】与车控 App `CarStateGate` 完全一致（`speed <= 2.0` 放行、否则
@@ -165,6 +185,16 @@ object BridgeContract {
     /** 目标车显示名（如 `BYD BLE3`）。**仅 UI**。 */
     const val KEY_BLE_NAME = "bleName"
 
+    /**
+     * **车机蓝牙（BR/EDR）MAC** —— 与 [KEY_BLE_MAC] 是两个不同的地址（`docs/74 §4` 实测：
+     * 车机 `…EC:A3` / 车旁 BLE 广播 `…1A:9A`）。
+     *
+     * 用途（`docs/79`）：本机拿它判「车机是否仍在通电」——已连接 ⇒ 视为车仍在上电/通电 ⇒
+     * 抑制解锁、抑制落锁、并给下电加一层 5 s 观察窗。空 = 用户没选，所有相关判据**全部不生效**
+     * （保持既有行为，这是新功能默认不改变老行为的口径）。
+     */
+    const val KEY_BLE_CAR_BT_MAC = "bleCarBtMac"
+
     // ---- 凭据键（裁定 G：设置页 AuthFlow 前移后经桥传入；宿主收到后 Keystore 加密落私有）----
     const val KEY_CRED_WATCH_IMEI = "cred.watchImei"
     const val KEY_CRED_SIGN_TOKEN = "cred.signToken"
@@ -197,10 +227,10 @@ object BridgeContract {
         KEY_NFC_SELECTED_NAME,
         // BLE（`docs/46` §7）
         KEY_BLE_ENABLED, KEY_BLE_AUTO_POWER, KEY_BLE_POWER_MODE,
-        KEY_BLE_BOOST, KEY_BLE_CFG_REV,
+        KEY_BLE_BOOST, KEY_BLE_CFG_REV, KEY_BLE_UNLOCK_POWER_CHECK,
         KEY_BLE_POCKET, KEY_BLE_NIGHT, KEY_BLE_SCREEN_THRESHOLD, KEY_BLE_POCKET_THRESHOLD,
         KEY_BLE_LOCK_CUSTOM, KEY_BLE_LOCK_THRESHOLD,
-        KEY_BLE_MAC, KEY_BLE_NAME,
+        KEY_BLE_MAC, KEY_BLE_NAME, KEY_BLE_CAR_BT_MAC,
     )
 
     /**
@@ -368,6 +398,86 @@ object BridgeContract {
      */
     const val AWAKE_MAX_PER_WINDOW = 2
 
+    // ---- 2026-12-06 取帧方案（docs/67，用户拍板）----
+
+    /**
+     * 唤醒的**去重地板**：3 s 内只发一发（`docs/67` §4.2 U2）。
+     *
+     * 开窗期 10 s 节拍 与 上电 +3 s 复核唤醒 会撞（例如 +23 / +26 两发），
+     * 两源共用这一道地板：谁先到谁发，后者跳过并落一行日志（便于复盘时区分
+     * "被去重"与"没发"）。
+     *
+     * ⚠️ 它**取代**了旧的 `AWAKE_MIN_GAP_MS`（30 s）在 M1 链路上的作用 ——
+     * 旧 30 s 地板是"别把云端打爆"的猜测，实测 4 连发 4/4 `code=0` 无限流
+     * （`docs/63` §3）。30 s 常量保留给非 M1 的自愈路径（[AWAKE_MAX_PER_WINDOW] 那一套）。
+     */
+    const val WAKE_DEDUP_MS = 3_000L
+
+    /**
+     * 开窗期唤醒周期（`docs/67` D7，**2026-12-06 由 10 s 改为 5 s**）：命令 **+3 s** 起，之后每 5 s。
+     *
+     * 【为什么改】`docs/71` 对 12-06 那次真车开门上电做了逐帧分解：端到端 28 s 里
+     * 我方判定+下发只占 1 s，其余 27 s 全在等车端产帧（等首帧 9 s、等门开 8 s、等上电 10 s）。
+     * 同一窗口出现 **4 发唤醒 → 4 份新快照（延迟 1/2/5/7 s）**，是迄今最强的正向证据。
+     * 若"唤醒→新帧 1~7 s"成立，节拍 5 s 可把 13 s 的采样空档压到 5~7 s。
+     *
+     * 【为什么原来是 10 s】单发唤醒实测 ~2 份快照、产数窗口 ~15 s（`docs/68` R/F 对照），
+     * 10 s 略短于 15 s ⇒ 相邻两发有部分重叠，宁可重叠不留缝。
+     *
+     * ⚠️ **知情选择**：`docs/66` 的对照结论是「60 s 窗内唤醒动作 8→15 次、份数不增」，
+     * 与上面的 4/4 证据矛盾且未调和（`docs/71` §4 列了两者的干扰因素）。
+     * 用户 2026-12-06 13:50 明确要求「直接改，压到 5 s」，**未先跑干净对照**。
+     * ⇒ 将来若捕获率无改善、或出现限流/耗电问题，**不得当作实现 bug 复盘**，
+     *   依据是 `docs/71` §7 与本注。
+     */
+    const val WAKE_CADENCE_PERIOD_MS = 5_000L
+
+    /** 开窗期第一发唤醒的起点（命令后，`docs/67` D7）。避开命令执行本身（3~15 s）。 */
+    const val WAKE_CADENCE_FIRST_MS = 3_000L
+
+    /**
+     * 开窗期唤醒的总次数上限——**不再有固定常量**，按窗口长度动态算。
+     *
+     * 见 `WindowManager.wakeCadenceMaxIdx(periodMs, firstMs)`：
+     * `上限 = floor((窗口跨度 − firstMs) / periodMs) + 1`。
+     * 60 s 窗口 + 5 s 档 ⇒ 12 发（+3/+8/+13/…/+58）；180 s 窗口 ⇒ 36 发；10 s 窗口 ⇒ 2 发。
+     *
+     * 【为什么去掉固定值】原 `WAKE_CADENCE_MAX = 6/12` 是按 60 s 默认窗口写死的，
+     * 而 `ConfigStore.windowSeconds` 可调 10~180 s —— 180 s 时只覆盖到命令后 ~60 s，
+     * 后半段等于没有节拍（`docs/71` §7.1 记过这个缺陷）。用户 2026-12-06 要求改为动态。
+     */
+
+    /**
+     * 「无基线」时唤醒后等一帧的时间（`docs/67` D4）。
+     *
+     * 实测唤醒后首帧要 3~10 s 才上来（`docs/65` §7），12 s 是留了余量的上限。
+     * 等不到 ⇒ 按「车速未知」处理（解锁/落锁放行、下电拒绝，`docs/67` §7）。
+     */
+    const val WAKE_AWAIT_MS = 12_000L
+
+    /**
+     * 预热（段一）总预算与换号上限（`docs/67` D3）。
+     *
+     * 拿不到可用帧时**不许无限轮询**：休眠车实测 12 次触发 / 90 s、0 份新数据
+     * （`docs/65` P2 段），无限轮询等于每 5 s 催一次云端，零收益还要冒限流风险。
+     * 超限即退回「等 RSSI 达标走唤醒分支」。
+     */
+    const val PREWARM_BUDGET_MS = 30_000L
+
+    /** 预热期间最多换号触发几次（配合上面的时间上限）。 */
+    const val PREWARM_MAX_TRIGGERS = 3
+
+    /**
+     * 上电复核的兜底唤醒时点（命令后 ms，`docs/67` D7 / §4）。
+     *
+     * 复核**下发即开跑**（不等唤醒），这一发只在"前几秒全是空壳帧"时补一脚。
+     * 上电是快变量（`code=0` 受理后车即开始动作），所以比落锁早 2 s。
+     */
+    const val WAKE_POWER_VERIFY_MS = 3_000L
+
+    /** 落锁/下电复核的兜底唤醒时点（命令后 ms，`docs/67` U1）。慢变量，晚 2 s。 */
+    const val WAKE_LOCK_VERIFY_MS = 5_000L
+
     /**
      * **门值超龄时允许「0→1 边沿」命中**（2026-12-05 10:15 实测后新增）。
      *
@@ -430,6 +540,20 @@ object BridgeContract {
     // 4.8.0：随「双帧」一起删除 `BLE_WINDOW_MS` / `BLE_MIN_HITS`（单帧不需要窗口累计）。
     /** 两次触发最小间隔：挡"刚解完走到后备箱又解一次"。 */
     const val BLE_MIN_INTERVAL_MS = 30000L
+
+    /**
+     * 「落锁下电」打开时，车机蓝牙仍连接 ⇒ 先观察多久再拍板（`docs/79 §3.3`）。
+     *
+     * 【为什么是 5 s（用户拍板）】窗口同时用来打唤醒取车况，等于把等待变成有用延迟。
+     * 【已知局限】5 s 短于一个扫描帧间隔（中位 6 s、最大 16 s，`docs/49 §1.2`），
+     * 所以窗口内可能一帧 RSSI 都没有 —— 因此窗口末的判据只能是"车况 + BT 状态"，
+     * 不能依赖窗口内的 RSSI 计数（唯一例外见 [BLE_CARBT_ENTER_ABORT]）。
+     */
+    const val BLE_CARBT_WINDOW_MS = 5_000L
+
+    /** 车况在窗口后最多等到这里（= 唤醒上限，从**唤醒发出**起算，不是"5 s 之后再等 12 s"）。 */
+    // 复用 WAKE_AWAIT_MS = 12_000L，不另设常量
+
 
     /**
      * 离车落锁的"断帧"门槛（4.7.4，docs/50）。

@@ -60,6 +60,10 @@ object SettingsState {
     var blePowerMode: String by mutableStateOf("M1")
     /** 优化解锁体验：锁定扫描参数 66/660（10% 占空比）。与屏幕状态无关。 */
     var bleBoost: Boolean by mutableStateOf(false)
+    /** 解锁校验车况（2026-12-07）：打开后只有下电状态（`powerGear != 3`）才解锁。 */
+    var bleUnlockPowerCheck: Boolean by mutableStateOf(
+        com.bydhooker.autostart.bridge.BridgeContract.DEF_BLE_UNLOCK_POWER_CHECK
+    )
     /** 离车落锁（4.3.0）：人离开后自动上锁。默认关。 */
     var bleAutoLock: Boolean by mutableStateOf(com.bydhooker.autostart.bridge.BridgeContract.DEF_BLE_AUTO_LOCK)
     /** 落锁下电（4.3.0；下发 CLOSEAIR，实车确认会下电）。依赖 [bleAutoLock]。 */
@@ -78,6 +82,12 @@ object SettingsState {
     var bleName: String by mutableStateOf("")
 
     /**
+     * **车机蓝牙（BR/EDR）MAC**（`docs/79`）：`…EC:A3` 这类，与 [bleMac] 不是同一个地址。
+     * 空 = 未选 ⇒ 车机 BT 三条判据全部不生效。**仅 UI 用；判定侧读 `ConfigStore`**。
+     */
+    var bleCarBtMac: String by mutableStateOf("")
+
+    /**
      * 蓝牙扩展侧 Hook 是否已就绪（读 `com.xiaomi.bluetooth` 私有目录里的标记文件）。
      *
      * 跨进程查不到 Hook 状态，与三击同款做法：注入侧装配成功写 `ble.ready`，
@@ -94,7 +104,7 @@ object SettingsState {
     /**
      * 申请蓝牙运行时权限的入口（由 `SettingsActivity` 注入，约定同 [exportLogs]）。
      *
-     * BLE 页的「选择车机BLE蓝牙 / 获取信号强度」都要 App 自己扫一次，
+     * BLE 页的「选择车辆BLE / 获取信号强度」都要 App 自己扫一次，
      * 而权限必须由 Activity 申请（本工程没有 activity-compose）。
      * **null = Activity 未就绪**，此时点击应无动作而不是崩。
      */

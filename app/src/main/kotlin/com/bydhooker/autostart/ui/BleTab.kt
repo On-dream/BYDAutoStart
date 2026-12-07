@@ -32,6 +32,7 @@ import top.yukonga.miuix.kmp.basic.ButtonDefaults
 import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.basic.SliderDefaults
 import top.yukonga.miuix.kmp.glass.GlassDialogButton
+import top.yukonga.miuix.kmp.glass.GlassDropdownPreference
 import top.yukonga.miuix.kmp.preference.ArrowPreference
 import top.yukonga.miuix.kmp.preference.RadioButtonLocation
 import top.yukonga.miuix.kmp.preference.RadioButtonPreference
@@ -94,8 +95,15 @@ fun BleTab(topInset: Dp = 0.dp) {
 object BleUiState {
     var devices: List<BleScanner.Dev> by mutableStateOf(emptyList())
     var scanning: Boolean by mutableStateOf(false)
-    /** 选车弹窗是否可见（点「选择车机BLE蓝牙」即打开，列表里实时填扫描结果）。 */
+    /** 选车弹窗是否可见（点「选择车辆BLE」即打开，列表里实时填扫描结果）。 */
     var showPicker: Boolean by mutableStateOf(false)
+    /**
+     * 「选择车机蓝牙」的已配对列表（`docs/79`；与上面的 BLE 选车是两回事）。
+     *
+     * 2026-12-07 23:5x 起该行改为原生下拉（`GlassDropdownPreference`），
+     * 不再有 `showCarBtPicker` 弹窗状态 —— 下拉的展开态由 miuix 组件自己管。
+     */
+    var carBtList: List<BleScanner.Bonded> by mutableStateOf(emptyList())
     /** 最近一次测量结果（dBm）；null = 未测 / 无信号。 */
     var lastRssi: Int? by mutableStateOf(null)
     /** 最近一次测量的标签（"手持" / "口袋"）。 */
@@ -130,7 +138,7 @@ private fun bleMasterSummary(): String = when {
     !SettingsState.credPresent -> "尚未授权：请先在首页完成扫码授权"
     // Hook 就绪判断必须排在"选车"之前：没注入蓝牙时，先选车也收不到任何广播
     !SettingsState.bleHookReady -> "蓝牙服务未就绪：请在 LSPosed 里给本模块勾选「蓝牙」作用域并重启"
-    SettingsState.bleMac.isEmpty() -> "服务已就绪，还没选择车机蓝牙（见下方「选择车机BLE蓝牙」）"
+    SettingsState.bleMac.isEmpty() -> "服务已就绪，还没选择车机蓝牙（见下方「选择车辆BLE」）"
     else -> "靠近车辆自动解锁"
 }
 
@@ -162,7 +170,7 @@ private fun BlePickCard() {
         // 用 `ArrowPreference`（而不是 `BasicComponent`）：右侧带箭头，视觉上明确"可点"，
         // 与「使用须知」保持一致（2026-11-26 用户要求）。
         ArrowPreference(
-            title = "选择车机BLE蓝牙",
+            title = "选择车辆BLE",
             summary = when {
                 SettingsState.bleMac.isNotEmpty() ->
                     "${SettingsState.bleName.ifEmpty { "已绑定" }} · ${SettingsState.bleMac}"
@@ -180,6 +188,17 @@ private fun BlePickCard() {
         )
         CardDivider()
 
+        // ---- 选择车机蓝牙（2026-12-07，`docs/79`）----
+        // 与上面「选择车辆BLE」**不是同一个东西**：那个是车旁 BLE 广播（`BYD BLE3`，
+        // 近距离判据）；这个选的是**车机 BR/EDR**（`元Pro` 这类已配对设备），
+        // 用在"车机是否仍在通电"的三条门禁上。两个地址不同，不能互相替代。
+        //
+        // 【2026-12-07 23:5x 用户要求：改成真·原生下拉（参照设置页「NFC 触发卡」）】
+        // 选的是**已配对列表**，点开之前就有 items（不像上面那个要现场扫描才有），
+        // 所以能用 `GlassDropdownPreference`（miuix-glass 原生玻璃下拉，非弹窗）。
+        BleCarBtDropdown()
+        CardDivider()
+
         // ---- 优化解锁体验：66/660（10% 占空比）----
         // 3.5.1：只在「开开关 / 启动模块 App / 屏幕切换之后」三个瞬间写，
         // 被别的 App 改写后不再实时纠回（用户明确接受）。
@@ -188,6 +207,19 @@ private fun BlePickCard() {
             onCheckedChange = { XposedServiceGate.writeBleBoost(it) },
             title = "优化解锁体验",
             summary = "略微提升功耗以优化解锁体验",
+            enabled = SettingsState.bleEnabled,
+        )
+        CardDivider()
+
+        // ---- 解锁校验车况（2026-12-07 用户要求，紧挨「优化解锁体验」之下）----
+        // 车速校验拦"车在动"，这一项拦"车已上电但静止"：上电状态下靠近车边再发一次解锁
+        // 既多余又可能与官方 App / 钥匙正在进行的操作打架。
+        // 只有明确 `powerGear == 3` 才算上电 ⇒ 取不到车况时仍放行（docs/67 U4 同口径）。
+        SwitchPreference(
+            checked = SettingsState.bleUnlockPowerCheck,
+            onCheckedChange = { XposedServiceGate.writeBleUnlockPowerCheck(it) },
+            title = "解锁校验车况",
+            summary = "开启后仅下电状态才会解锁",
             enabled = SettingsState.bleEnabled,
         )
         CardDivider()
@@ -218,7 +250,59 @@ private fun BlePickCard() {
 }
 
 /**
- * 选车弹窗（`docs/46` §8 的「选择车机BLE蓝牙」下拉）。
+ * 「选择车机蓝牙」原生下拉（`docs/79`）。
+ *
+ * 【为什么这个能用下拉、上面那个不能】上面选的是**车旁 BLE 广播**，items 只能靠现场扫描
+ * 产生（点之前是空的）；这里选的是**已配对设备**，`getBondedDevices()` 同步就能给全量，
+ * 点开前 items 已经在手 ⇒ 可以直接用 miuix 原生 `GlassDropdownPreference`。
+ *
+ * 【为什么不是弹窗】2026-12-07 用户要求「参照设置页的 NFC 触发卡选择」改成下拉，
+ * 即 `NfcCardPicker.kt` 同一套组件（真机已验证该组件在本 Scaffold 下可用）。
+ *
+ * 【每行只显示「名称 · MAC」】用户要求参照「选择车辆BLE」的副行格式，
+ * 不再出现「…尾号 · 车机 · 未连接」这类附加信息。
+ */
+@Composable
+private fun BleCarBtDropdown() {
+    val ctx = LocalContext.current
+    // 下拉要求"点开之前就有 items" ⇒ 进入本卡先加载一次（切页回来会重新组合，顺带刷新）。
+    // 没权限时不查（`refreshBonded` 会弹 Toast，进页面就弹太吵），由行内 summary 提示授权。
+    LaunchedEffect(Unit) {
+        if (BleScanner.hasPermission(ctx)) refreshBonded(ctx)
+    }
+    val list = BleUiState.carBtList
+    val hasPerm = BleScanner.hasPermission(ctx)
+    val picked = list.firstOrNull {
+        it.mac.equals(SettingsState.bleCarBtMac, ignoreCase = true)
+    }
+    GlassDropdownPreference(
+        onSelectedIndexChange = { index ->
+            // 越界（理论上不会）时静默不写，与 `NfcCardPicker` 同口径
+            list.getOrNull(index)?.let { d -> XposedServiceGate.writeBleCarBtTarget(d.mac) }
+        },
+        items = list.map { "${it.name} · ${it.mac}" },
+        selectedIndex = list.indexOfFirst {
+            it.mac.equals(SettingsState.bleCarBtMac, ignoreCase = true)
+        },
+        title = "选择车机蓝牙",
+        // 选中时右侧已经显示「名称 · MAC」，这里不再重复；未选/找不到时才给一句说明。
+        summary = when {
+            !hasPerm -> "缺少蓝牙权限，请先在本页授权"
+            SettingsState.bleCarBtMac.isEmpty() ->
+                "点此选择（可选；选了才启用「车机仍连接」判据）"
+            picked == null -> "所选设备已不在已配对列表（可能已解绑或换了车）"
+            else -> null
+        },
+        backdrop = LocalBhBackdrop.current,
+        // 弹层宽默认上限 288 dp，名称较长的设备会把 MAC 省略成「3C:AF:…」。
+        // 用户 2026-12-07 明确"MAC 被省略也没关系"（选中的那台在行内 summary 里是完整的），
+        // 因此不为显示更全去改 `GlassPopupSizing` 默认值。
+        enabled = SettingsState.bleEnabled && hasPerm,
+    )
+}
+
+/**
+ * 选车弹窗（`docs/46` §8 的「选择车辆BLE」下拉）。
  *
  * 【为什么用弹窗而不是 `GlassDropdownPreference`】
  * 原生下拉必须在**点之前**就有 items；而我们的 items 只能靠现场扫描产生。
@@ -233,7 +317,7 @@ fun BleDeviceDialog() {
     val ctx = LocalContext.current
     BhGlassDialog(
         show = BleUiState.showPicker,
-        title = "选择车机 BLE 蓝牙",
+        title = "选择车辆 BLE",
         summary = if (BleUiState.scanning) {
             "请在车内主驾进行扫描｜正在扫描附近设备…（约 8 秒）"
         } else {
@@ -300,6 +384,16 @@ fun BleDeviceDialog() {
             }
         }
     }
+}
+
+/** 读取已配对列表（同步返回，回调在主线程）。 */
+private fun refreshBonded(ctx: android.content.Context) {
+    if (!BleScanner.hasPermission(ctx)) {
+        BleUiState.carBtList = emptyList()
+        Toast.makeText(ctx, "缺少蓝牙权限，请先在本页授权", Toast.LENGTH_SHORT).show()
+        return
+    }
+    BleScanner.bonded(ctx) { list -> BleUiState.carBtList = list }
 }
 
 private fun startDeviceScan(

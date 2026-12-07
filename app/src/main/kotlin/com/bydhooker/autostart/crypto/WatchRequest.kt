@@ -538,9 +538,24 @@ object WatchRequest {
         val res = post(PATH_REMOTE_CONTROL, "{\"request\":\"$payload\"}")
             ?: return RemoteControlResult(0, null)
         val (code, body) = res
-        if (code !in 200..299) return RemoteControlResult(code, null)
+        if (code !in 200..299) {
+            lastCtrlReply = "HTTP$code（非 2xx）"
+            return RemoteControlResult(code, null)
+        }
+        // 5.0.15：把业务码留存一份给 adb 探针回显（`CmdProbe`）。生产判定仍只看 code==0，
+        // 这里只是「现场能不能一眼看到云端到底回了什么」，不参与任何判定。
+        lastCtrlReply = "HTTP$code/${replyText(body, cred)}"
         return RemoteControlResult(code, decryptResponse(body))
     }
+
+    /**
+     * 最近一次 `remoteControl` 的响应摘要（已脱敏、已截断）。
+     *
+     * 与 [lastAwakeReply] 对称。只给 `CmdProbe` 的 adb 回显用，**不参与任何判定**。
+     */
+    @Volatile
+    var lastCtrlReply: String = ""
+        private set
 
     // ---- 取帧会话（一次触发 + 同 serial 轮询，2026-12-05 用户拍板 A）----
     //
@@ -571,6 +586,17 @@ object WatchRequest {
      * 约束（最快 1 次/3 s）。
      */
     @Volatile private var rtNeedNewSerial = false
+
+    /**
+     * 本进程**累计换号（重新触发）次数**（2026-12-06，`docs/67` D3 的计量依据）。
+     *
+     * 预热的预算里有一条「期间最多换号 3 次」，而"换号"是 `ensureSerial` 内部的动作，
+     * 外层只能数这个计数器。用累计值做差，比在取帧层开定向回调简单得多。
+     */
+    @Volatile private var rtSerialSeq = 0
+
+    /** 累计换号次数（跨窗口累加，调用方自己取差）。 */
+    fun serialSeq(): Int = rtSerialSeq
 
     /** 距本次触发过去了多久（ms）；无会话返回 0。 */
     private fun sessionAgeMs(now: Long = System.currentTimeMillis()): Long =
@@ -631,6 +657,7 @@ object WatchRequest {
             rtLastPollAt = 0L
             rtLastOutcome = null
             rtNeedNewSerial = false
+            rtSerialSeq++
             EventLog.debug(
                 "RT_SESSION",
                 when {
@@ -676,6 +703,28 @@ object WatchRequest {
             rtLastPollAt = System.currentTimeMillis()
             rtLastOutcome = o
             return o
+        }
+    }
+
+    /**
+     * **纯读**（5.0.17，2026-12-06）：只用当前已有 serial 查一次结果，
+     * **不触发、不换号、不作废串号、不更新节流时间**。
+     *
+     * 【与 `pollStatus` 的区别】`pollStatus` 走 `ensureSerial`：TTL 到点会换号，
+     * 读到陈旧/无时间戳快照还会置 `rtNeedNewSerial` ⇒ 下一发必然重新触发。
+     * 那套语义是**生产取帧**要的（"这份帧废了，去要新的"），但它使
+     * 「唤醒之后不换号到底能读到什么」这个问题**永远测不出来** —— 每次读都在换号，
+     * 分不清新帧是唤醒带来的还是换号带来的。
+     *
+     * 本方法就是那个"只读不动"的参照。**不要在生产路径里用它取帧**：
+     * serial 用满后它会一直回放同一份旧帧（第三方实测：同一串号连查 60 次只有 1 次采样）。
+     */
+    fun peek(cred: Credential?, budgetMs: Long = 2_500L): FetchOutcome {
+        if (cred == null) return FetchOutcome.Failed("noCred")
+        val s = rtSerial ?: return FetchOutcome.NoData("", "noserial", 0L)
+        if (rtVin != null && rtVin != cred.vin) return FetchOutcome.NoData("", "vinChanged", 0L)
+        return synchronized(rtLock) {
+            guardedStep(budgetMs) { rtResult(cred, s) } ?: FetchOutcome.Failed("budget")
         }
     }
 
@@ -785,17 +834,34 @@ object WatchRequest {
     }
 
     /**
-     * remoteAwakeRequest：G-4 唤醒（本窗最多 1 次；有效性【不知道】）。
+     * remoteAwakeRequest：G-4 唤醒。
      *
      * ⚠️ 2026-12-05 之前**没有任何调用点** —— `StatusPoller.WatchClient.awake()` 里只有一行
      * 假日志。今天接上了，所以这里必须把 HTTP 结果如实写出来，否则又一次"看不见它有没有发生"。
+     *
+     * ⭐ **5.0.14 报文形态修正（同日实测）**：原先用 [buildInner]（`commandType` 全家），
+     * 实测**永远**回 `code=226 网络繁忙`（HTTP 200，极易被当成"已受理"）。同一时刻三形态对照：
+     *
+     * | 形态 | 内层 | 结果 |
+     * |---|---|---|
+     * | A | `commandType` 全家 + appChannel | `code=226 网络繁忙` |
+     * | B | `{vin}` 单字段，**不带** appChannel | `code=9003 需要校验账号合法性` |
+     * | C | `{vin}` 单字段，**带** appChannel | `code=0 success` + `respondData` |
+     *
+     * 第三方车控 SDK（`WatchApiClient.remoteAwake(vin)` → `loginBody({vin})` →
+     * `bodyParams(..., withIdentity=true, withAppChannel=false)`）的真实形态就是 C：
+     * `loginBody` 的 `withIdentity=true` 分支**始终**把 appChannel 写进签名串与 body，
+     * 第二个参数只管「无 identity 时是否补 appChannel」。所以 C 才是对的。
+     *
+     * 「建错形态也回 HTTP 200」是这个接口最大的坑：只看 HTTP 码会一路以为唤醒在生效。
      */
     fun awake(cred: Credential?): Boolean {
         if (cred == null) return false
-        val (inner, _, _) = buildInner("remoteAwakeRequest", cred) ?: run {
-            EventLog.warn("AWAKE", "唤醒请求报文构造失败")
-            return false
-        }
+        val (inner, _, _) = buildInnerRaw(listOf("vin" to cred.vin), cred, withAppChannel = true)
+            ?: run {
+                EventLog.warn("AWAKE", "唤醒请求报文构造失败")
+                return false
+            }
         val st = (System.currentTimeMillis() / 1000).toString()
         val payload = wrapAndEncrypt(inner, st) ?: run {
             EventLog.warn("AWAKE", "唤醒请求外层包装失败（白盒表未就绪？）")
@@ -805,10 +871,100 @@ object WatchRequest {
             EventLog.warn("AWAKE", "唤醒请求发送失败/超时")
             return false
         }
-        val (code, _) = res
+        val (code, body) = res
         val ok = code in 200..299
-        EventLog.info("AWAKE", "remoteAwakeRequest → HTTP $code（${if (ok) "已受理" else "失败"}）")
+        // 5.0.12：把响应体也解出来 —— HTTP 200 只代表「云受理」，与业务码无关。
+        val reply = replyText(body, cred)
+        lastAwakeReply = reply
+        EventLog.info("AWAKE", "remoteAwakeRequest → HTTP $code 响应=$reply")
         return ok
+    }
+
+    /**
+     * 最近一次唤醒响应（解密后的摘要，已脱敏、已截断）。给 `wake` 探针回显用。
+     *
+     * 生产路径（`StatusPoller`）不看它，只靠日志；探针要一行 stdout 就能看到，才方便现场判读。
+     */
+    @Volatile
+    var lastAwakeReply: String = ""
+        private set
+
+    /**
+     * 响应体 → 可读摘要。
+     *
+     * 车云全接口同一个信封（`{code, response:"F…", message}`），所以先试 [decryptResponse]；
+     * 解不开就退回原始 body（服务端偶尔直接回明文错误 JSON，或信封格式变了）。
+     * 两种都过一遍 [maskReply]，避免把 vin/token/sign 这类凭据写进日志。
+     *
+     * 若解密后的 JSON 带 `respondData`（十六进制密文，AES-256-CBC / key=`encryToken` / IV 全零，
+     * 与第三方 SDK `WatchCipher.aes256CbcDecryptBase64Key` 逐字同口径），再解一层附在末尾。
+     */
+    private fun replyText(body: String, cred: Credential? = null): String {
+        if (body.isBlank()) return "(空body)"
+        val decoded = decryptResponse(body)
+        val txt = if (decoded != null) decoded.toString() else {
+            try {
+                JSONObject(body).toString()
+            } catch (_: Throwable) {
+                body
+            }
+        }
+        val masked = maskReply(txt)
+        val withInner = if (decoded != null && cred != null) {
+            val rd = decoded.optString("respondData", "")
+            val clear = if (rd.isEmpty()) null else try {
+                String(InnerCipher.aes256CbcDecrypt(rd, InnerCipher.deriveKey(cred.encryToken)),
+                    StandardCharsets.UTF_8)
+            } catch (_: Throwable) {
+                null
+            }
+            if (clear == null) masked else "$masked respondData明文=${maskReply(clear).take(300)}"
+        } else {
+            masked
+        }
+        return if (withInner.length > 700) withInner.take(700) + "…(共${withInner.length}B)" else withInner
+    }
+
+    /** 把响应里可能回显的凭据字段打成 `***`（日志只在本地，但仍按凭据对待）。 */
+    private fun maskReply(s: String): String {
+        val keys = listOf(
+            "vin", "signToken", "encryToken", "passWord", "watchImei",
+            "identifier", "encryData", "sign", "token", "password",
+        )
+        var out = s
+        for (k in keys) {
+            out = out.replace(Regex("\"$k\"\\s*:\\s*\"[^\"]*\""), "\"$k\":\"***\"")
+        }
+        return out
+    }
+
+    /**
+     * **唤醒报文形态对照实验**（5.0.13，2026-12-05 23:1x）。
+     *
+     * 背景：`awake()` 用 [buildInner]（`commandType` 全家 + `commandPwd` + `controlParamsMap`
+     * + `source`），实测每次都是 HTTP 200 但业务 `code=226 网络繁忙`。而同一路径族
+     * （`/watch/control/rc/` 前缀）的 `getStatusNow` 实测**内层只能是 `{vin}` 单字段**，
+     * 「塞 commandType 全家必 226」（`WatchRequest.buildInnerRaw` KDoc，2026-11-08 实测）。
+     * 所以 226 有两种可能，必须一次对照分清：
+     *   ① 服务端限流/车叫不醒（与报文无关）；
+     *   ② 我们把 awake 的报文形态写错了（与 getStatusNow 同样的坑）。
+     *
+     * @param vinOnly `true` = 走 `{vin}` 单字段形态（与 getStatusNow 同款，`appChannel` 也不带）
+     * @return 解密后的响应摘要；网络/解密失败返回 `fail:原因`
+     */
+    fun awakeProbe(cred: Credential?, vinOnly: Boolean, withAppChannel: Boolean = true): String {
+        if (cred == null) return "fail:noCred"
+        val built: String? = if (vinOnly) {
+            buildInnerRaw(listOf("vin" to cred.vin), cred, withAppChannel = withAppChannel)?.first
+        } else {
+            buildInner("remoteAwakeRequest", cred, withAppChannel = withAppChannel)?.first
+        }
+        val inner = built ?: return "fail:build"
+        val st = (System.currentTimeMillis() / 1000).toString()
+        val payload = wrapAndEncrypt(inner, st) ?: return "fail:wrap"
+        val res = post(PATH_AWAKE, "{\"request\":\"$payload\"}") ?: return "fail:net"
+        val code = res.first
+        return "HTTP$code/${replyText(res.second, cred)}"
     }
 }
 

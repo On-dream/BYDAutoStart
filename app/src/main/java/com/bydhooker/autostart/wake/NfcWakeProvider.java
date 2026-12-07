@@ -31,7 +31,13 @@ import org.json.JSONArray;
  * 各自就地执行，这个 Provider 不再承载任何执行事件。
  *
  * 【安全】exported=true 仍保留（tsmclient 与模块不同签名，signature 级权限会拒绝它）。
- * 现在即便被任意应用调用，最坏结果也只是**写两条 UI 数据**，不会下发车控指令。
+ * 5.0.10~5.0.14 期间这条结论是「被任意应用调用，最坏只写两条 UI 数据，不会动车」。
+ * ⚠️ **5.0.15 起这句话不再成立**：新增的 `METHOD_CMD` 会真的下发车控指令。
+ * 因此 `CmdProbe.callerAllowed()` 强制 uid 白名单（仅 root 0 / shell 2000），
+ * 普通应用调用会被直接拒绝。改动这一行之前请先读 `CmdProbe` 的 KDoc。
+ *
+ * 【5.0.10 追加】`sample` / `fetch` 两个**只读** method（车况采样实验用，见 {@link StatusSampler}）。
+ * 它们只发云端两个 GET 接口，**不产生任何车控指令**。
  */
 public class NfcWakeProvider extends ContentProvider {
 
@@ -64,7 +70,85 @@ public class NfcWakeProvider extends ContentProvider {
         out.putLong("uid", Process.myUid());
 
         boolean ok = false;
-        if (!NfcChannel.METHOD_NFC.equals(method) || extras == null || ctx == null) {
+        if (ctx == null) {
+            out.putBoolean(NfcChannel.RESULT_OK, false);
+            return out;
+        }
+
+        // ---- 5.0.10：取车况的 adb 入口（只读 GET，与车控无关）----
+        // `sample` 立刻返回、后台跑；`fetch` 同步取一帧。计划串优先取 arg，其次 extras.plan。
+        if (NfcChannel.METHOD_SAMPLE.equals(method)) {
+            String plan = arg;
+            if (plan == null && extras != null) plan = extras.getString(NfcChannel.EXTRA_PLAN);
+            String text = StatusSampler.start(ctx, plan);
+            out.putBoolean(NfcChannel.RESULT_OK, !text.startsWith("ERR"));
+            out.putString(NfcChannel.RESULT_TEXT, text);
+            log("SAMPLE_CMD", "plan=" + plan + " → " + text);
+            return out;
+        }
+        if (NfcChannel.METHOD_FETCH.equals(method)) {
+            // arg 形如 `reuse` / `fresh` / `fresh:8000`（后缀是等待预算 ms，默认 2500）
+            String a = arg == null ? "" : arg.trim();
+            boolean fresh = !a.startsWith("reuse");
+            long budget = 2_500L;
+            int c = a.indexOf(':');
+            if (c >= 0) {
+                try {
+                    budget = Long.parseLong(a.substring(c + 1).trim());
+                } catch (NumberFormatException ignored) {
+                }
+            }
+            if (budget < 500L) budget = 500L;
+            if (budget > 30_000L) budget = 30_000L;
+            Bundle r = StatusSampler.fetchOnce(ctx, fresh, budget);
+            log("FETCH_CMD", String.valueOf(r.getString(NfcChannel.RESULT_TEXT)));
+            return r;
+        }
+        if (NfcChannel.METHOD_WAKE.equals(method)) {
+            int hold = 20;
+            try {
+                if (arg != null && arg.trim().length() > 0) hold = Integer.parseInt(arg.trim());
+            } catch (NumberFormatException ignored) {
+            }
+            Bundle r = StatusSampler.wakeOnce(ctx, hold);
+            log("WAKE_CMD", String.valueOf(r.getString(NfcChannel.RESULT_TEXT)));
+            return r;
+        }
+        // 5.0.17：纯读（不触发、不换号），「唤醒后不换号能读到什么」的对照组
+        if (NfcChannel.METHOD_READ.equals(method)) {
+            long budget = 2_500L;
+            try {
+                if (arg != null && arg.trim().length() > 0) budget = Long.parseLong(arg.trim());
+            } catch (NumberFormatException ignored) {
+            }
+            if (budget < 500L) budget = 500L;
+            if (budget > 30_000L) budget = 30_000L;
+            Bundle r = StatusSampler.readOnce(ctx, budget);
+            log("READ_CMD", String.valueOf(r.getString(NfcChannel.RESULT_TEXT)));
+            return r;
+        }
+        // 5.0.16：只发一发唤醒、立刻返回（对照实验用，不侵占读节拍）
+        if (NfcChannel.METHOD_NUDGE.equals(method)) {
+            Bundle r = StatusSampler.nudge(ctx);
+            log("NUDGE_CMD", String.valueOf(r.getString(NfcChannel.RESULT_TEXT)));
+            return r;
+        }
+        // 5.0.13：同一时刻连发两种报文形态，分清 226 是「限流」还是「报文写错」
+        if (NfcChannel.METHOD_AWAKE_SHAPE.equals(method)) {
+            Bundle r = StatusSampler.awakeShape(ctx, arg);
+            log("AWAKE_SHAPE", String.valueOf(r.getString(NfcChannel.RESULT_TEXT)));
+            return r;
+        }
+        // 5.0.15：车控命令（**唯一会动车**的入口，uid 白名单在 CmdProbe 里）
+        if (NfcChannel.METHOD_CMD.equals(method)) {
+            String a = arg;
+            if (a == null && extras != null) a = extras.getString("action");
+            Bundle r = CmdProbe.run(ctx, a);
+            log("CMD_CMD", String.valueOf(r.getString(NfcChannel.RESULT_TEXT)));
+            return r;
+        }
+
+        if (!NfcChannel.METHOD_NFC.equals(method) || extras == null) {
             out.putBoolean(NfcChannel.RESULT_OK, false);
             return out;
         }

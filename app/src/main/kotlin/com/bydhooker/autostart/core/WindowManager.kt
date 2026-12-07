@@ -1,5 +1,6 @@
 package com.bydhooker.autostart.core
 
+import com.bydhooker.autostart.bridge.BridgeContract
 import com.bydhooker.autostart.bridge.ConfigStore
 import com.bydhooker.autostart.island.IslandEvent
 import com.bydhooker.autostart.island.IslandReporter
@@ -35,7 +36,10 @@ object TriggerSource {
         if (ConfigStore.mode.equals("M2", ignoreCase = true)) {
             M2Runner.onUnlock(event)
         } else {
-            WindowManager.onUnlock(event)
+            // 2026-12-08 用户拍板：App / 三击 / NFC 三条链的「开门上电」统一按 BLE 的口径开窗
+            // —— 都带固定唤醒节拍。理由：四条链在 M1 阶段是同一件事（解了锁、开窗等 leftFrontDoor），
+            // 不带节拍时只能靠 `maybeAwake` 被动兜底，实测门值很容易整窗错过（docs/67 段三的旧口径作废）。
+            WindowManager.onUnlock(event, BridgeContract.WAKE_CADENCE_PERIOD_MS)
         }
     }
 
@@ -67,7 +71,8 @@ object TriggerSource {
             NfcM2Runner.onSwipe(UnlockEvent("nfc", ts))
             return
         }
-        WindowManager.onUnlock(UnlockEvent("nfc", ts))
+        // 2026-12-08 与 `onUnlockCommand` 同口径：刷卡开的窗也带固定唤醒节拍
+        WindowManager.onUnlock(UnlockEvent("nfc", ts), BridgeContract.WAKE_CADENCE_PERIOD_MS)
     }
 }
 
@@ -92,6 +97,17 @@ object WindowManager {
         private set
     /** 本窗已发出几次唤醒（上限 [BridgeContract.AWAKE_MAX_PER_WINDOW]）。 */
     @Volatile var awakeCountThisWindow = 0
+        private set
+
+    /**
+     * 本窗的**唤醒节拍**（ms，0 = 不打节拍）。
+     *
+     * 只有「BLE 解锁」开的窗才带节拍（`docs/67` 段三：命令已下发、车正在产数，
+     * 每 5 s 补一发把产数窗口接上；发数上限按窗口长度动态算，见 [wakeCadenceMaxIdx]）。
+     * App 内解锁 / 三击 / NFC 刷卡开的窗**不带** ——
+     * 那些来源没有"刚发过车控命令"这个前提，打唤醒纯耗电。
+     */
+    @Volatile var wakeCadenceMs = 0L
         private set
     /** 本窗累计：收到几帧、其中门值可用几帧、门值超龄几帧（关窗时一行汇总）。 */
     @Volatile var framesThisWindow = 0
@@ -192,12 +208,29 @@ object WindowManager {
      */
     @Volatile private var sawUnlockedInWindow = false
 
-    fun onUnlock(event: com.bydhooker.autostart.model.UnlockEvent) {
+    /**
+     * 开窗。
+     *
+     * @param wakeCadenceMs 开窗期唤醒节拍周期（0 = 不带节拍）。**2026-12-08 起四条链
+     *   （App / NFC / 三击 / BLE）一律传 {@link BridgeContract#WAKE_CADENCE_PERIOD_MS}**：
+     *   它们在本阶段是同一件事（已解锁、开窗等 `leftFrontDoor`），旧口径「只有 BLE 带节拍」
+     *   已作废 —— 不带节拍时只剩 `maybeAwake` 被动兜底，门值整窗错过是实测问题。
+     *   保留 0 默认值只为探针/未来"确实不该唤醒"的窗口留口子。
+     */
+    fun onUnlock(
+        event: com.bydhooker.autostart.model.UnlockEvent,
+        wakeCadenceMs: Long = 0L,
+    ) {
         val now = event.ts
         if (isWindowOpen(now)) {
             // Q4 裁定：同窗重复解锁 → 刷新截止时间；**不是新窗口**——
             // alreadySent / lastLf / staleStreak / awakeCount 不重置
             windowDeadlineTs = now + ConfigStore.windowSeconds * 1000L
+            // 顺延时把节拍补上：同一窗先由 App 解锁开（无节拍），又被 BLE 解锁顺延，
+            // 这时命令确实发过了，该按 BLE 的规则补唤醒。
+            if (wakeCadenceMs > 0L && this.wakeCadenceMs <= 0L) {
+                this.wakeCadenceMs = wakeCadenceMs
+            }
             EventLog.info(
                 "WINDOW_REFRESH",
                 "再次解锁或刷卡，等待窗口顺延 ${ConfigStore.windowSeconds} 秒（不是新窗口、不会重复下发）",
@@ -225,6 +258,7 @@ object WindowManager {
         // 宽限期从开窗起算：刚开窗的前 10 s 拿到「暂无数据」不算陈旧（见 lastFreshAt 注释）
         lastFreshAt = now
         windowSource = event.source
+        this.wakeCadenceMs = wakeCadenceMs
         lastLockFl = null
         lastLockTs = 0L
         sawUnlockedInWindow = false
@@ -238,6 +272,33 @@ object WindowManager {
 
     fun isWindowOpen(now: Long = System.currentTimeMillis()): Boolean =
         windowDeadlineTs > now
+
+    /** 本窗跨度（秒）= 截止 − 起点；含 Q4 顺延。仅供日志与节拍上限推导。 */
+    val windowSpanSec: Long
+        get() = if (windowStartTs <= 0L || windowDeadlineTs <= windowStartTs) 0L
+        else (windowDeadlineTs - windowStartTs) / 1000L
+
+    /**
+     * 本窗开窗期唤醒的**发数上限**——按实际窗口长度动态算（`docs/67` D7/D8）。
+     *
+     * 【为什么不再用固定 6/12】固定值是按 60 s 默认窗口算出来的；用户可把窗口调到 10~180 s，
+     * 固定值在 180 s 时只覆盖到命令后 60 s，后半段等于没有节拍（`docs/71` §7.1 记过这个缺陷）。
+     * 现在按 `windowDeadlineTs - windowStartTs` 算：窗口多长就发多少发，短窗自然少发。
+     *
+     * 【Q4 顺延的影响】同窗重复解锁只刷新 `windowDeadlineTs`，于是上限随之后移——
+     * 这是有意的：窗口被拉长了，采样空档也变长，节拍该跟到底。
+     *
+     * @param periodMs 节拍周期（[wakeCadenceMs]，0 = 不打节拍 ⇒ 返 0）
+     * @param firstMs  第一发的起点（命令后多少 ms）
+     * @return 发数上限；窗口未开或无节拍时返 0
+     */
+    fun wakeCadenceMaxIdx(periodMs: Long, firstMs: Long): Int {
+        if (periodMs <= 0L) return 0
+        if (windowStartTs <= 0L || windowDeadlineTs <= windowStartTs) return 0
+        val span = windowDeadlineTs - windowStartTs
+        if (span <= firstMs) return 1
+        return ((span - firstMs) / periodMs).toInt() + 1
+    }
 
     /**
      * 窗口剩余毫秒（关窗时返回 0）。
@@ -296,6 +357,7 @@ object WindowManager {
         staleDoorFrames = 0
         resetFp()
         windowSource = ""
+        this.wakeCadenceMs = 0L
         lastLockFl = null
         lastLockTs = 0L
         sawUnlockedInWindow = false

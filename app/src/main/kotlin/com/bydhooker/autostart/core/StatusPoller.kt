@@ -96,6 +96,60 @@ object StatusPoller {
     /** 只为「被地板挡下」的日志去重（按 lastAwakeAt 记，一个地板窗口只记一条）。 */
     @Volatile private var awakeSkipLoggedAt = 0L
 
+    /**
+     * 开窗期节拍已经打到第几发（0 = 还没打）。
+     *
+     * 用 tick 做节拍器而不是另起一个定时器：tick 本来就是 1 s 一次、窗口关闭时自动停，
+     * 另起线程反而要多管一份生命周期。代价是节拍精度等于轮询间隔（1 s），
+     * 对 10 s 的周期无所谓。
+     */
+    @Volatile private var cadenceIdx = 0
+
+    /**
+     * 开窗期唤醒节拍（`docs/67` D7/D8）：**命令后 +3 s 起，每 5 s 一发，抓到门开即停**。
+     *
+     * 【为什么不复用 [maybeAwake]】那套是按"读到陈旧帧/暂无数据"临时起意的，
+     * 用车状态决定打不打；这里要的是**固定节拍**，与读没读到数据无关 ——
+     * 因为实测（`docs/65` P3）命令后车本来就在按自己的节拍产数，读不到不代表车没醒。
+     *
+     * 【与 +3 s 上电复核唤醒的关系】两者共用一个 3 s 去重地板（[WakeGate]），
+     * 谁先到谁发：例如 +8 s 的节拍与 +5 s 的复核唤醒只隔 3 s ⇒ 边缘情况会被去重。
+     *
+     * 【周期 2026-12-06 由 10 s 改为 5 s】依据与"知情选择"的书面记录见
+     * `BridgeContract.WAKE_CADENCE_PERIOD_MS` 的注释与 `docs/71` §7。
+     * `docs/66` 的"无剂量-反应"与 `docs/71` 的"4 发唤醒→4 份新帧"尚未调和，
+     * 本次是用户要求先改后验，这里的注释只为将来复盘留锚点。
+     */
+    private fun maybeCadenceAwake(cred: Credential?, now: Long) {
+        val period = WindowManager.wakeCadenceMs
+        if (period <= 0L) return
+        // D9：夜间未开「夜间可用」⇒ 连节拍也停（正常路径下这种窗口根本开不出来，
+        // 这条只为覆盖"开窗途中用户刚把夜间可用关掉"这一种边角）
+        if (BleConfig.nightBlocked()) return
+        // 已经命中并下发 ⇒ 立刻停（D8：抓到门=1 不必再唤醒，马上要上电了）
+        if (WindowManager.alreadySent) return
+        val elapsed = now - WindowManager.windowStartTs
+        val since = elapsed - BridgeContract.WAKE_CADENCE_FIRST_MS
+        if (since < 0L) return
+        val idx = (since / period).toInt() + 1
+        if (idx <= cadenceIdx) return
+        cadenceIdx = idx
+        // idx 从 1 开始；上限按窗口长度动态算（60 s + 5 s 档 ⇒ +3/+8/+13/…/+58 共 12 发）
+        val maxIdx = WindowManager.wakeCadenceMaxIdx(period, BridgeContract.WAKE_CADENCE_FIRST_MS)
+        if (idx > maxIdx) {
+            if (idx == maxIdx + 1) {
+                EventLog.debug(
+                    "AWAKE",
+                    "开窗期唤醒已打满 $maxIdx 发（窗口 ${WindowManager.windowSpanSec} s、每 "
+                        + "${period / 1000}s 一发），本窗不再补",
+                )
+            }
+            return
+        }
+        WindowManager.markAwakeCalled()
+        WakeGate.awake(cred, "开窗期第 $idx 发（命令后 ${elapsed / 1000}s，每 ${period / 1000}s 一发）")
+    }
+
     @Synchronized
     fun start() {
         if (future != null && future?.isDone == false) return
@@ -104,6 +158,7 @@ object StatusPoller {
             return
         }
         val interval = ConfigStore.pollIntervalMs.toLong().coerceAtLeast(500)
+        cadenceIdx = 0
         future = NetExecutor.scheduleWithDelay({ tick() }, 0, interval)
         EventLog.debug("POLL", "轮询启动：interval=${interval}ms（result 请求另有 1.5 s 节流）")
     }
@@ -115,6 +170,7 @@ object StatusPoller {
         } catch (_: Throwable) {
         } finally {
             future = null
+            cadenceIdx = 0
         }
         // 关窗即清取帧会话：下一个窗口必须从新触发开始，不能复用上一个窗口的结论
         try {
@@ -152,6 +208,9 @@ object StatusPoller {
                 EventLog.error("POLL", "StatusSource 未注入（WatchRequest 未就绪）")
                 return
             }
+            // 开窗期唤醒节拍（**2026-12-08 起四条链都带**：App / NFC / 三击 / BLE，
+            // 见 `WindowManager.onUnlock` 的 wakeCadenceMs 注释；旧口径「只有 BLE」已作废）
+            maybeCadenceAwake(cred, now)
             when (val o = src.poll(cred, budget)) {
                 is FetchOutcome.Frame -> onFrame(cred, o.frame, now)
                 is FetchOutcome.NoData -> onNoData(cred, o, now)
@@ -327,6 +386,13 @@ object StatusPoller {
      * 直到 10:17:03 下发落锁指令才醒 ⇒ 一次不够，本窗补第二次（地板仍挡着不会打爆云端）。
      */
     private fun maybeAwake(cred: Credential?, why: String) {
+        // 【2026-12-08 起这条路实际已不再走到】四条链开窗都带节拍（wakeCadenceMs > 0）
+        // ⇒ 这里恒 return。保留它，只为"不带节拍的窗口"（探针 / 未来新增来源）兜底。
+        //
+        // 原口径（2026-12-06）：带节拍的窗口不用这条自愈路径 —— 节拍是固定周期，
+        // 再按"读到旧帧"临时补发会让实际唤醒频率失控、打乱 `docs/67` D7 的时序；
+        // 当时非 BLE 窗口（App/三击/NFC）照旧走这里。
+        if (WindowManager.wakeCadenceMs > 0L) return
         if (WindowManager.awakeCountThisWindow >= BridgeContract.AWAKE_MAX_PER_WINDOW) return
         // 时间节奏：开窗后（或上次唤醒后）至少 [RT_AWAKE_AFTER_MS] 才叫第一次。
         // 旧实现在"开窗第一帧就超龄"时立刻发唤醒 —— 那会儿车端多半还没来得及被唤醒，
@@ -359,24 +425,15 @@ object StatusPoller {
         }
         WindowManager.markAwakeCalled()
         lastAwakeAt = now
-        EventLog.info("AWAKE", "触发唤醒车端：$why")
-        WatchClient.awake(cred)
+        // 2026-12-06：统一走 WakeGate（含 3 s 去重），否则它与节拍/复核唤醒会互相穿插
+        WakeGate.awake(cred, why)
     }
 
-    /** watch 客户端动作（remoteAwakeRequest；实现在 WatchRequest）。 */
+    /** 保留给历史日志文案引用；实际发送已收归 [WakeGate]。 */
+    @Suppress("unused")
     object WatchClient {
         fun awake(cred: Credential?) {
-            val src = source
-            if (src == null) {
-                EventLog.warn("AWAKE", "数据源未注入，无法唤醒车端")
-                return
-            }
-            val ok = try {
-                src.awake(cred)
-            } catch (t: Throwable) {
-                false
-            }
-            if (!ok) EventLog.warn("AWAKE", "唤醒请求未成功（详见同刻 AWAKE / NET_TIMEOUT 日志）")
+            WakeGate.awake(cred, "外部调用")
         }
     }
 }

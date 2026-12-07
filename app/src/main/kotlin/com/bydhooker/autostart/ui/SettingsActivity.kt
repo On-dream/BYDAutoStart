@@ -80,7 +80,7 @@ class SettingsActivity : ComponentActivity() {
     /**
      * BLE 运行时权限入口（2026-11-25，`docs/46` §9）。
      *
-     * 只在「选择车机BLE蓝牙 / 获取信号强度」时按需申请 —— 不在启动时弹，
+     * 只在「选择车辆BLE / 获取信号强度」时按需申请 —— 不在启动时弹，
      * 避免第一次打开 App 就被无关权限打断。授予结果不回填 UI：
      * 用户返回 BLE 页再点一次即可（`BleScanner.hasPermission` 每次实时查）。
      */
@@ -600,6 +600,8 @@ class SettingsActivity : ComponentActivity() {
                 // 2026-11-25（docs/46）：BLE 选车弹窗。必须挂在这里 —— 它用 GlassDialog，
                 // 依赖 Scaffold 提供的 MiuixPopupHost，且 backdrop 不能进录制区。
                 BleDeviceDialog()
+                // 2026-12-07（docs/79）：「选择车机蓝牙」自 5.0.24 起改为**原生玻璃下拉**
+                // （`GlassDropdownPreference`，同 NFC 触发卡），原先的 `BleCarBtDialog` 已删除。
                 // 2026-11-21：NFC 触发卡已改为设置页内的**原生玻璃下拉**
                 // （`GlassDropdownPreference`，见 NfcCardPicker.kt），
                 // 原先「点开弹一个自绘单选弹窗」的 `NfcCardPickerDialog` 已删除。

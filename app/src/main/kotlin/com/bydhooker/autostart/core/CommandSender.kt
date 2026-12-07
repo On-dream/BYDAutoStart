@@ -234,7 +234,18 @@ object CommandSender {
         }
         // 窗口内**持续轮询**（不再受 verifyRetry 次数限制）：实测车端执行 6 s 内
         // 常常还没上电，固定 3 次会在车真正上电前就放弃 → 误报 VERIFY_PENDING。
+        //
+        // 2026-12-06（docs/67 D7）：命令后 **+3 s 补一发唤醒**，作为"前几秒全是空壳帧/
+        // code=29"的兜底。复核本身仍然下发即开跑（不等唤醒）——实测首帧要 3~10 s 才上来
+        // （docs/65 §7），若等唤醒再查，等于白扔 10 s 预算。
+        var woke = false
         while (System.currentTimeMillis() - startTs <= BridgeContract.DEF_VERIFY_TIMEOUT_MS_M2) {
+            val elapsedNow = System.currentTimeMillis() - startTs
+            if (!woke && elapsedNow >= BridgeContract.WAKE_POWER_VERIFY_MS) {
+                woke = true
+                WakeGate.awake(cred, "上电复核兜底（命令后 "
+                    + (BridgeContract.WAKE_POWER_VERIFY_MS / 1000) + "s）")
+            }
             try {
                 // 复核走 M2 轻量取帧（rt 两步 + 短轮询），数据源与下发前判定一致
                 val frame = WatchRequest.fetchFreshStatus(cred, maxTries = 2)

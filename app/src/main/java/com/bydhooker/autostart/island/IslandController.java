@@ -66,6 +66,11 @@ public final class IslandController {
      */
     private static final int NOTIF_ID_LOCK_OK = 4246;
     private static final int NOTIF_ID_LOCK_FAIL = 4247;
+    /**
+     * 「未落锁」通知（2026-12-07）：车还上电着，按配置不锁车。独立 id，
+     * 既不能被"已锁车"（4246）覆盖，也不能顶掉"锁车失败"（4247）—— 三者的语义完全不同。
+     */
+    private static final int NOTIF_ID_LOCK_SKIP = 4248;
     private static final String CHANNEL_ID_LOCK_OK = "bydhk_lock_done";
 
     /** 落锁岛 S1 的兜底时长，与 `IslandPayload.LOCK_WATCHDOG_SEC` 保持一致（25 s）。 */
@@ -137,6 +142,12 @@ public final class IslandController {
             if (IslandEvent.TYPE_LOCK_REPORT.equals(type)) {
                 // 同上：落锁结果通知也不进岛管线（docs/53 §4）
                 postLockReport(ctx, ts, lockMode, failKind);
+                return;
+            }
+            if (IslandEvent.TYPE_LOCK_SKIP_POWERED.equals(type)) {
+                // 2026-12-07：「未落锁（车仍上电）」同样不进岛管线 —— 它不是过程态，
+                // 而是"这一次根本没发落锁"的事实，需要留存到用户看见
+                postLockSkipped(ctx, ts);
                 return;
             }
 
@@ -316,6 +327,44 @@ public final class IslandController {
             return "靠近车辆";
         }
         return "App 解锁";
+    }
+
+    /**
+     * 「未落锁」通知（2026-12-07）：车还上电着，按配置**不锁车**。
+     *
+     * 【为什么不复用 4246/4247】4246 = 已锁车、4247 = 锁车失败，本条是"没锁、
+     * 也不打算锁"。共用 id 会让用户看到错误的事实（比如"已锁车"顶掉"未落锁"），
+     * 而这恰恰是必须让人看见的那种状态（车还上电着、门可能没锁）。
+     *
+     * 走「车辆安全提醒」（HIGH）渠道，与 4247 一致 —— 它需要被注意到。
+     * 文案按用户 2026-12-07 原话：标题「未落锁」，小字「HH:mm 车辆仍是上电状态，不落锁」。
+     */
+    private static void postLockSkipped(Context ctx, long ts) {
+        try {
+            NotificationManager nm =
+                    (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
+            if (nm == null) {
+                return;
+            }
+            ensureWarnChannel(nm);
+            final String time = new SimpleDateFormat("HH:mm", Locale.CHINA).format(new Date(ts));
+            final String body = time + " 车辆仍是上电状态，不落锁";
+            Notification n = new Notification.Builder(ctx, CHANNEL_ID_WARN)
+                    .setSmallIcon(Icon.createWithBitmap(dot()))
+                    .setContentTitle("未落锁")
+                    .setContentText(body)
+                    .setStyle(new Notification.BigTextStyle().bigText(body))
+                    .setCategory(Notification.CATEGORY_STATUS)
+                    .setAutoCancel(true)
+                    .setOngoing(false)
+                    .setShowWhen(false)
+                    .build();
+            nm.notify(NOTIF_ID_LOCK_SKIP, n);
+            android.util.Log.i("BYDHK", "LOCK_SKIP_POWERED_POSTED|ts=" + ts);
+        } catch (Throwable t) {
+            // 展示链失败静默：通知只是附加功能，绝不影响落锁判定本身
+            android.util.Log.w("BYDHK", "LOCK_SKIP_POST_FAIL|" + t.getClass().getSimpleName());
+        }
     }
 
     /**

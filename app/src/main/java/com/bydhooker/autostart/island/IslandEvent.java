@@ -77,6 +77,19 @@ public final class IslandEvent {
      */
     public static final String TYPE_LOCK_REPORT = "LOCK_REPORT";
 
+    /**
+     * 【非岛事件】**未落锁**通知（2026-12-07「落锁下电」关闭时新增）。
+     *
+     * 触发点：走完车速闸门、准备落锁之前发现 `powerGear == 3`（车还上电着）
+     * ⇒ 按用户口径不锁车、也不动状态机，只留一条通知：
+     * 「未落锁 · HH:MM 车辆仍是上电状态，不落锁」。
+     *
+     * 与 [TYPE_LOCK_REPORT] 的区别：那一条是"落锁动作跑完了的结果"，这一条是
+     * **动作根本没发**（连 `LOCKDOOR` 都没下发），所以单独一个类型 / 单独一个 id，
+     * 不能互相覆盖（否则"已锁车"会把"没锁"顶掉，用户就看不到真正的风险）。
+     */
+    public static final String TYPE_LOCK_SKIP_POWERED = "LOCK_SKIP_POWERED";
+
     public static final String K_TYPE = "type";
     public static final String K_TS = "ts";
     public static final String K_DEADLINE = "deadline";

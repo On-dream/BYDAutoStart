@@ -2,7 +2,9 @@ package com.bydhooker.autostart.data
 
 import android.Manifest
 import android.bluetooth.BluetoothAdapter
+import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothManager
+import android.bluetooth.BluetoothProfile
 import android.bluetooth.le.ScanCallback
 import android.bluetooth.le.ScanFilter
 import android.bluetooth.le.ScanResult
@@ -225,4 +227,105 @@ object BleScanner {
 
     /** 仅供调试：UUID 解析是否可用。 */
     internal fun uuid(): UUID = UUID.fromString(BYD_UUID)
+
+    // ---------------- 已配对设备（「选择车机蓝牙」，docs/79）----------------
+
+    /**
+     * 一台**已配对**设备（BR/EDR 侧）。
+     *
+     * @param name      设备名（可能为空，界面用"未知设备"兜底）
+     * @param mac       地址（大写冒号）
+     * @param connected 当前是否有任一 profile 处于连接态
+     * @param kind      粗略分类（"车机" / "耳机音箱" / "手表" / "其他"），仅用于排序与提示
+     */
+    data class Bonded(
+        val name: String,
+        val mac: String,
+        val connected: Boolean,
+        val kind: String,
+    )
+
+    /**
+     * 列出手机**已配对**的蓝牙设备，供「选择车机蓝牙」下拉使用（`docs/79`）。
+     *
+     * 【为什么不复用 [devices]】那个是 BLE 扫描结果（按 RSSI 取前 7、只要 BYD 广播），
+     * 车机 BLE 与车机 BR/EDR **是两个不同地址**（实测 `…1A:9A` vs `…EC:A3`），
+     * 用扫描列表根本选不到车机蓝牙。
+     *
+     * 【排序】已连接优先 → "车机"类优先 → 名称。用户多半在车里坐着选，
+     * 已连接的那台几乎一定是它。
+     *
+     * 【权限】需要 `BLUETOOTH_CONNECT`（[hasPermission] 已一并检查）：
+     * 取已配对列表与连接态都由它把关（服务端强制点见 `docs/74 §2`）。
+     */
+    fun bonded(ctx: Context, onDone: (List<Bonded>) -> Unit) {
+        val ad = adapter(ctx)
+        if (ad == null || !ad.isEnabled || !hasPermission(ctx)) {
+            main.post { onDone(emptyList()) }
+            return
+        }
+        val result = ArrayList<Bonded>()
+        try {
+            // 先收集"有哪些 MAC 当前连着"：车机实测只连 HFP、A2DP 连不上（docs/74 §4），
+            // 所以必须聚合多个 profile，任一命中即算已连接。
+            val connectedMacs = HashSet<String>()
+            val bm = ctx.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
+            val profiles = intArrayOf(
+                BluetoothProfile.HEADSET,   // 1  HFP —— 本机车机实际只走这条（docs/74 §4）
+                BluetoothProfile.A2DP,      // 2
+                11,                         // A2DP_SINK（@hide，SDK 里没有常量）
+                12,                         // AVRCP_CONTROLLER（@hide）
+                6,                          // PBAP（@hide）
+                9,                          // MAP（@hide）
+                4,                          // HID_HOST（@hide）
+                BluetoothProfile.GATT,      // 7
+            )
+            if (bm != null) {
+                for (p in profiles) {
+                    try {
+                        bm.getConnectedDevices(p)?.forEach { d ->
+                            d.address?.let { connectedMacs.add(it.uppercase()) }
+                        }
+                    } catch (_: Throwable) {
+                    }
+                }
+            }
+            ad.bondedDevices?.forEach { d: BluetoothDevice ->
+                try {
+                    val mac = d.address?.uppercase() ?: return@forEach
+                    result.add(
+                        Bonded(
+                            name = d.name?.takeIf { it.isNotBlank() } ?: "未知设备",
+                            mac = mac,
+                            connected = connectedMacs.contains(mac),
+                            kind = kindOf(d),
+                        )
+                    )
+                } catch (_: Throwable) {
+                }
+            }
+        } catch (_: Throwable) {
+        }
+        val sorted = result.sortedWith(
+            compareByDescending<Bonded> { it.connected }
+                .thenByDescending { it.kind == "车机" }
+                .thenBy { it.name }
+        )
+        main.post { onDone(sorted) }
+    }
+
+    /**
+     * 粗略分类。车机常见两种上报（本机 `元Pro` 报的是 `HANDSFREE`，不是 `CAR_AUDIO`），
+     * 所以两种都算"车机"；其余只用来给用户一个直观标签。
+     */
+    private fun kindOf(d: BluetoothDevice): String = try {
+        when (d.bluetoothClass?.deviceClass) {
+            0x0420, 0x0408 -> "车机"          // CAR_AUDIO / HANDSFREE
+            0x0404, 0x0418, 0x2404, 0x2408 -> "耳机音箱"
+            0x0700 -> "手表"
+            else -> "其他"
+        }
+    } catch (_: Throwable) {
+        "其他"
+    }
 }

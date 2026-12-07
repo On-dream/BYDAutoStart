@@ -33,10 +33,11 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * 与状态机的 30 s `GAP_RESET_MS` 故意不同：状态机误复位会误解锁（必须保守），
  * 落锁误触发只是多锁一次（可再解），可以激进。
  *
- * 【只锁我们解过的车】所有入口都要求"本次会话由 BLE 命中开启"：
+ * 【只锁我们开过会话的车】所有入口都要求"本次会话由 BLE 命中开启"：
  *   · [onUnlocked] 只在 `BleScanHook` 的 `hit` 分支调用；
+ *   · [onUnlockWithheld] 只在命中后被「解锁校验车况」挡下时调用（会话照开，只是没解锁）；
  *   · [onLeftConfirmed] 只在状态机 `reset` 时调用，而 reset 只能从 TRIGGERED 出去。
- * 用户自己开的车、自己按钥匙锁的车，我们一次都不会碰。
+ * 用户自己开的车、自己按钥匙锁的车（我们没命中过），一次都不会碰。
  *
  * 【不重试】[sAttempted] 保证一个会话最多落锁一次：下发失败也不重来，
  * 否则网络不好时会变成每 18 s 发一条的循环。
@@ -57,14 +58,25 @@ public final class BleAutoLock {
     private static final AtomicBoolean sAttempted = new AtomicBoolean(false);
 
     /**
-     * 最近一次**真正投递成功**的解锁时刻（0 = 本进程还没解锁过）。4.9.4 新增。
+     * **本会话起点**（0 = 本进程当前没有活会话）。4.9.4 新增，2026-12-07 扩语义。
+     *
+     * 【原语义】最近一次**真正投递成功**的解锁时刻。
+     * 【现语义（2026-12-07 用户拍板）】最近一次 **BLE 命中并投递成交**的时刻 ——
+     * 包括"命中但被「解锁校验车况」挡下、根本没解锁"那种（见 [onUnlockWithheld]）。
+     * 于是这个字段同时承担两件事，改名会牵动 docs/50·54，故保留原名：
+     *   ① `fire()` 的"只锁本模块会话"闸门（值 0 = 不是我们的会话，绝不落锁）；
+     *   ② 解锁后抑制窗口的起点（[suppressRemainMs]）。
+     *
+     * 【为什么 pg 拦下也要留会话】否则"车停着上电、人靠近被拦"一次，本会话就永久
+     * 失去落锁能力，人真走了车会通电过夜。上电到底该不该锁，交给落锁那一刻的
+     * pg 门禁（`BleLocalExec` ⓪b）判断，而不是在解锁这一步提前放弃整趟会话。
      *
      * 【用途：解锁后抑制落锁（docs/54）】2026-12-02 07:19 实车事故：解锁后 **3 s**，
      * 一帧 -91 就触发单帧 exit → 落锁 → CLOSEAIR → 整车下电。紧接着 07:20:03~08 连续
      * 5 条 `BLE_SUPPRESS`（rssi -76/-74/-71/-62/-64）证明人一直站在车边。
      *
      * 判定"人已离开"靠信号，而人刚从车边走过来的那段时间信号必然还在剧烈变化 ——
-     * 这段时间里任何"离开"证据都不可信。所以：**解锁后一个完整窗口期内，不落锁。**
+     * 这段时间里任何"离开"证据都不可信。所以：**解锁（或命中被挡）后一个完整窗口期内，不落锁。**
      *
      * 窗口长度直接取"开门上电的窗口期"（`ConfigStore.windowSeconds`，默认 60 s），
      * **与是否打开「BLE解锁自动上电」无关** —— 这是时间上的"人正在路上"，不是上电功能的一部分。
@@ -91,6 +103,30 @@ public final class BleAutoLock {
         sAttempted.set(false);
         sUnlockedAtMs = System.currentTimeMillis();
         schedule();
+    }
+
+    /**
+     * **命中但没解锁**（被「解锁校验车况」按 pg=3 挡下）时调用：保留/续建本会话。
+     *
+     * 2026-12-07 用户拍板："解锁被 pg 拦下后，仍需具备落锁能力。"
+     *
+     * 与 [onUnlocked] 的差别只有一处：**`sUnlockedAtMs` 只在还没有会话时补设，绝不后移**。
+     * 因为命中那一刻 `BleScanHook` 已经调过 [onUnlocked] 把窗口起点定好了；这里若无条件
+     * 覆盖，被拦时若刚等过 12 s 唤醒，抑制窗口就会整体后移 12 s，落锁跟着晚 12 s。
+     *
+     * 同时复位 `sAttempted`：本会话此前若尝试过落锁被挡（行驶中 / 上电），得让它还能再试；
+     * 真正的"上电到底锁不锁"由落锁侧 pg 门禁在那一刻复核。
+     */
+    public static void onUnlockWithheld() {
+        if (!enabled()) {
+            cancel();
+            return;
+        }
+        sAttempted.set(false);
+        if (sUnlockedAtMs == 0L) sUnlockedAtMs = System.currentTimeMillis();
+        schedule();
+        EventLog.INSTANCE.info("BLE_LOCK_SESSION",
+                "解锁被挡 ⇒ 落锁会话保留（不发解锁，但仍会按离车判定落锁）");
     }
 
     /** 每收到一帧（状态仍为 TRIGGERED）时调用：把 18 s 空闲计时往后推。 */
@@ -188,7 +224,9 @@ public final class BleAutoLock {
     private static void fire(String why) {
         if (!enabled()) return;
 
-        // 本进程还没成功投递过解锁 ⇒ 不是我们的会话，绝不落锁（docs/50「只锁本模块解锁过的车」）
+        // 本进程没有活会话 ⇒ 绝不是我该锁的车（docs/50「只锁本模块开启的会话」）。
+        // 注意"会话"含**命中被 pg 拦下、根本没解锁**那种（2026-12-07，见 onUnlockWithheld）：
+        // 那种情况仍然要能落锁，锁不锁由落锁侧 pg 门禁当场复核。
         if (sUnlockedAtMs == 0L) return;
 
         // 4.9.4 A：解锁后窗口期内不落锁（docs/54）
@@ -196,8 +234,8 @@ public final class BleAutoLock {
         if (remain > 0L) {
             final long win = suppressMs();
             EventLog.INSTANCE.info("BLE_LOCK_INHIBIT",
-                    "解锁后 " + ((win - remain) / 1000) + " s，仍在窗口期（" + (win / 1000)
-                            + " s）内 ⇒ 本次不落锁，窗口结束后重判|" + why);
+                    "命中（解锁或被 pg 挡）后 " + ((win - remain) / 1000) + " s，仍在窗口期（"
+                            + (win / 1000) + " s）内 ⇒ 本次不落锁，窗口结束后重判|" + why);
             scheduleAt(remain, BleAutoLock::onSuppressRecheck);
             return;
         }

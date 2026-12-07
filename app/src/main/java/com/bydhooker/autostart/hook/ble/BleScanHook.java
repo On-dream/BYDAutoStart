@@ -160,21 +160,30 @@ public final class BleScanHook implements XposedInterface.Hooker {
             return;
         }
 
-        // 只在"还没解锁（IDLE）且人还在走近（rssi < enter）"时预取车况基线（docs/49 §9.3）：
+        // 只在"还没解锁（IDLE）且人还在走近（rssi < enter）"时预热车况基线（docs/49 §9.3）：
         //   · 已解锁/在车里（TRIGGERED）⇒ 一次都不查；
         //   · 人已经在阈值以上（马上要命中）⇒ 也没必要查，查完也来不及用；
-        //   · 只有"感受到车、但还没到门口"这一段是预取的窗口 —— 走到门边时缓存已热。
-        // 命中那一帧不预取：runFlow 会自己现场查。
-        // 5.0.9：`judge=false`（夜间未开夜间可用）时预取同样没意义 —— 这一帧不可能命中，
+        //   · 只有"感受到车、但还没到门口"这一段是预热的窗口 —— 走到门边时基线已就绪。
+        // 命中那一帧不预热：runFlow 会自己走段二（有基线直接用，没有就唤醒等帧）。
+        // 5.0.9：`judge=false`（夜间未开夜间可用）时预热同样没意义 —— 这一帧不可能命中，
         // 不该为了一个不会发生的解锁去发云端请求。
+        //
+        // 2026-12-06（docs/67 段一）：`startPrewarm()` **拿到第一帧可用即停**，
+        // 不再按数据龄反复刷新；已有未消费的基线时它是空操作（只读几个 volatile）。
         if (judge && v.getState() == BleHitDetector.State.IDLE && rssi < enter) {
-            BleStatusCache.primeIfStale();
+            BleStatusCache.startPrewarm();
         }
 
         // 复位（gap 断帧 / 单帧 < exit）已由状态机自己记日志（BLE_GAP_RESET / BLE_DISARM），
         // 这里不再重复打一行；但它是"人已离开"最直接的证据，立刻触发落锁（不等 18 s 计时）。
-        if (v.getReset()) {
-            BleAutoLock.onLeftConfirmed("状态机判定已离开");
+        // 5.0.23（docs/79）：两条"人已离开"入口 ——
+        //   · left  = 跌破 exit（**不复位**，可重复发生；落锁被挡后仍能续判）
+        //   · reset = gap 30 s（唯一的状态复位）
+        // 二者都立刻触发落锁判定，不等 18 s 计时。
+        if (v.getLeft() || v.getReset()) {
+            BleAutoLock.onLeftConfirmed(v.getReset()
+                    ? "状态机判定已离开（断帧复位）"
+                    : "状态机判定已离开");
             return;
         }
 

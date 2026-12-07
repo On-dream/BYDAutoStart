@@ -88,9 +88,17 @@ object BleConfig {
     @Suppress("UNUSED_PARAMETER")
     fun shouldJudge(screenOn: Boolean): Boolean {
         if (!armed()) return false
-        if (isNight() && !ConfigStore.bleNight) return false
+        if (nightBlocked()) return false
         return true
     }
+
+    /**
+     * 夜间且用户没开「夜间可用」⇒ **一切耗电的 BLE 动作都停**。
+     *
+     * `docs/67` D9：预热与唤醒都要发云端请求（都要花钱/花电），夜间关闭时不许绕过
+     * 夜间开关去做。判定口径与 [shouldJudge] 完全一致（22:00–05:59）。
+     */
+    fun nightBlocked(): Boolean = isNight() && !ConfigStore.bleNight
 
     // 4.8.0：删除 `frameMode()` / `singleFrame()` —— 判定恒为单帧，不再有粒度这一维。
 

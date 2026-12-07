@@ -118,6 +118,9 @@ object XposedServiceGate {
         SettingsState.bleAutoPower = all[BridgeContract.KEY_BLE_AUTO_POWER] as? Boolean ?: false
         SettingsState.blePowerMode = (all[BridgeContract.KEY_BLE_POWER_MODE] as? String) ?: "M1"
         SettingsState.bleBoost = all[BridgeContract.KEY_BLE_BOOST] as? Boolean ?: false
+        SettingsState.bleUnlockPowerCheck =
+            all[BridgeContract.KEY_BLE_UNLOCK_POWER_CHECK] as? Boolean
+                ?: BridgeContract.DEF_BLE_UNLOCK_POWER_CHECK
         SettingsState.bleAutoLock =
             all[BridgeContract.KEY_BLE_AUTO_LOCK] as? Boolean ?: BridgeContract.DEF_BLE_AUTO_LOCK
         SettingsState.bleAutoLockPowerOff =
@@ -136,6 +139,7 @@ object XposedServiceGate {
             ?: BridgeContract.DEF_BLE_POCKET_THRESHOLD
         SettingsState.bleMac = (all[BridgeContract.KEY_BLE_MAC] as? String) ?: ""
         SettingsState.bleName = (all[BridgeContract.KEY_BLE_NAME] as? String) ?: ""
+        SettingsState.bleCarBtMac = (all[BridgeContract.KEY_BLE_CAR_BT_MAC] as? String) ?: ""
         // Hook 三层与卡列表存于本 App 私有 SP（NfcLocalState），不在 remote prefs 里
         SettingsState.reloadNfcLocal()
         // 配置也回填一份到 ConfigStore —— 模块进程若承担执行层，判据/窗口要读它
@@ -305,6 +309,9 @@ object XposedServiceGate {
         append("bleAutoPower=").append(SettingsState.bleAutoPower).append('\n')
         append("blePowerMode=").append(SettingsState.blePowerMode).append('\n')
         append("bleBoost=").append(SettingsState.bleBoost).append('\n')
+        // 5.0.21：解锁校验车况 —— **新键必须同时出现在这里**，否则文件通道（主通道）
+        // 里没有它，蓝牙进程冷启动后会一直用默认值（与 4.7.5 漏写落锁阈值同款问题）。
+        append("bleUnlockPowerCheck=").append(SettingsState.bleUnlockPowerCheck).append('\n')
         append("bleAutoLock=").append(SettingsState.bleAutoLock).append('\n')
         append("bleAutoLockPowerOff=").append(SettingsState.bleAutoLockPowerOff).append('\n')
         append("blePocket=").append(SettingsState.blePocket).append('\n')
@@ -318,6 +325,9 @@ object XposedServiceGate {
         append("bleLockThreshold=").append(SettingsState.bleLockThreshold).append('\n')
         append("bleMac=").append(SettingsState.bleMac).append('\n')
         append("bleName=").append(SettingsState.bleName).append('\n')
+        // 5.0.23（docs/79）：车机蓝牙 MAC —— 同上，新键必须同时出现在这里，
+        // 否则文件通道（主通道）缺它 ⇒ 蓝牙进程冷启动后车机 BT 判据恒为"未配置"。
+        append("bleCarBtMac=").append(SettingsState.bleCarBtMac).append('\n')
     }
 
     // ---- BLE 接近解锁（`docs/46` §7）----
@@ -369,6 +379,17 @@ object XposedServiceGate {
             } catch (_: Throwable) {
             }
         }, "bydhooker-ble-boost").apply { isDaemon = true }.start()
+    }
+
+    /**
+     * 「解锁校验车况」（2026-12-07）：只写配置，判定全在蓝牙进程（`BleLocalExec.runFlow`）。
+     *
+     * 打开 ⇒ 解锁前在车速校验之外再看 `powerGear`，== 3（已上电）就放弃本次解锁。
+     */
+    fun writeBleUnlockPowerCheck(v: Boolean) {
+        editor()?.putBoolean(BridgeContract.KEY_BLE_UNLOCK_POWER_CHECK, v)?.commit()
+        SettingsState.bleUnlockPowerCheck = v
+        republishBleConfig()
     }
 
     fun writeBlePocket(v: Boolean) {
@@ -457,6 +478,21 @@ object XposedServiceGate {
         SettingsState.bleMac = normalized
         SettingsState.bleName = name
         com.bydhooker.autostart.core.BleHitDetector.reset()
+        republishBleConfig()
+    }
+
+    /**
+     * 「选择车机蓝牙」：存车机 **BR/EDR** MAC（`docs/79`）。
+     *
+     * 【为什么不复用 [writeBleTarget]】那是车旁 BLE 广播目标（`BYD BLE3`，LE 地址）；
+     * 车机 BR/EDR 是另一个地址（`docs/74 §4` 实测 …1A:9A vs …EC:A3）。两者**互不替代**。
+     *
+     * 【空串 = 取消选择】车机 BT 判据随即全部失效，回到既有行为（新功能默认不改老行为）。
+     */
+    fun writeBleCarBtTarget(mac: String) {
+        val normalized = mac.trim().replace('-', ':').uppercase()
+        editor()?.putString(BridgeContract.KEY_BLE_CAR_BT_MAC, normalized)?.commit()
+        SettingsState.bleCarBtMac = normalized
         republishBleConfig()
     }
 

@@ -143,6 +143,10 @@ object ConfigStore {
     @Volatile var bleBoost: Boolean = false
         private set
 
+    /** 解锁校验车况（2026-12-07）：打开后只有 `powerGear != 3`（下电）才解锁。默认关。 */
+    @Volatile var bleUnlockPowerCheck: Boolean = BridgeContract.DEF_BLE_UNLOCK_POWER_CHECK
+        private set
+
     /** 离车落锁（4.3.0）：人离开后自动 LOCKDOOR。默认关。 */
     @Volatile var bleAutoLock: Boolean = BridgeContract.DEF_BLE_AUTO_LOCK
         private set
@@ -169,6 +173,15 @@ object ConfigStore {
     @Volatile var bleMac: String = ""
         private set
     @Volatile var bleName: String = ""
+        private set
+
+    /**
+     * 车机蓝牙（BR/EDR）MAC（`docs/79`）。空 = 用户没选 ⇒ 车机 BT 判据全部不生效。
+     *
+     * 【与 [bleMac] 的区别】**必须分开存**：`bleMac` 是车旁 BLE 广播目标（`BYD BLE3`），
+     * 车机 BR/EDR 是另一个地址（`docs/74 §4` 实测 …1A:9A vs …EC:A3）。
+     */
+    @Volatile var bleCarBtMac: String = ""
         private set
 
     @Volatile var windowSeconds: Int = BridgeContract.DEF_WINDOW_SECONDS
@@ -226,6 +239,7 @@ object ConfigStore {
         (all[BridgeContract.KEY_BLE_AUTO_POWER] as? Boolean)?.let { bleAutoPower = it }
         (all[BridgeContract.KEY_BLE_POWER_MODE] as? String)?.let { if (it.isNotEmpty()) blePowerMode = it }
         (all[BridgeContract.KEY_BLE_BOOST] as? Boolean)?.let { bleBoost = it }
+        (all[BridgeContract.KEY_BLE_UNLOCK_POWER_CHECK] as? Boolean)?.let { bleUnlockPowerCheck = it }
         (all[BridgeContract.KEY_BLE_AUTO_LOCK] as? Boolean)?.let { bleAutoLock = it }
         (all[BridgeContract.KEY_BLE_AUTO_LOCK_POWER_OFF] as? Boolean)?.let { bleAutoLockPowerOff = it }
         (all[BridgeContract.KEY_BLE_LOCK_CUSTOM] as? Boolean)?.let { bleLockCustom = it }
@@ -236,6 +250,7 @@ object ConfigStore {
         (all[BridgeContract.KEY_BLE_POCKET_THRESHOLD] as? Number)?.let { blePocketThreshold = it.toInt() }
         (all[BridgeContract.KEY_BLE_MAC] as? String)?.let { bleMac = it }
         (all[BridgeContract.KEY_BLE_NAME] as? String)?.let { bleName = it }
+        (all[BridgeContract.KEY_BLE_CAR_BT_MAC] as? String)?.let { bleCarBtMac = it }
     }
 
     fun onRemoteChanged(key: String) {
@@ -268,6 +283,8 @@ object ConfigStore {
             BridgeContract.KEY_BLE_AUTO_POWER -> bleAutoPower = asBool(raw) ?: bleAutoPower
             BridgeContract.KEY_BLE_POWER_MODE -> blePowerMode = asString(raw) ?: "M1"
             BridgeContract.KEY_BLE_BOOST -> bleBoost = asBool(raw) ?: bleBoost
+            BridgeContract.KEY_BLE_UNLOCK_POWER_CHECK ->
+                bleUnlockPowerCheck = asBool(raw) ?: bleUnlockPowerCheck
             BridgeContract.KEY_BLE_AUTO_LOCK -> bleAutoLock = asBool(raw) ?: bleAutoLock
             BridgeContract.KEY_BLE_AUTO_LOCK_POWER_OFF ->
                 bleAutoLockPowerOff = asBool(raw) ?: bleAutoLockPowerOff
@@ -282,6 +299,7 @@ object ConfigStore {
                 asInt(raw) ?: BridgeContract.DEF_BLE_POCKET_THRESHOLD
             BridgeContract.KEY_BLE_MAC -> bleMac = asString(raw) ?: ""
             BridgeContract.KEY_BLE_NAME -> bleName = asString(raw) ?: ""
+            BridgeContract.KEY_BLE_CAR_BT_MAC -> bleCarBtMac = asString(raw) ?: ""
             else -> return
         }
         // 配置键（非凭据）无敏感值，落值便于真机核对类型/取值
