@@ -581,11 +581,21 @@ object WatchRequest {
      * 不会因为多问几遍就变新（他们实测 42 s 里 request 发了 0 次、result 打了 40 次，
      * 44 秒的人拉门/上车一次也没采到）。他们的修法就是「每采到一份有效快照就作废串号」。
      *
-     * 我们照此办理，但只在**这份快照陈旧/无时间戳**时作废：`code=29` 时串号还留着
-     * （车机正在推，换号等于重新排队）。成本受 [BridgeContract.RT_TRIGGER_MIN_GAP_MS]
-     * 约束（最快 1 次/3 s）。
+     * ★ 2026-12-08（docs/78，用户拍板）：**完全照此办理** —— 读到任何一帧（新鲜或陈旧）
+     * 就作废串号；只有 `code=29` / 空壳（还没采到）时才留着它继续读。
+     * 改前仅在「陈旧/无时间戳」时作废，新鲜帧反而继续复用同一串号，导致整个 TTL 窗口
+     * 反复回放同一份帧（docs/61 的 10~17 s 粒度就是这么来的）。
+     * 成本受 [BridgeContract.RT_TRIGGER_MIN_GAP_MS] 约束（最快 1 次/3 s）。
      */
     @Volatile private var rtNeedNewSerial = false
+
+    /**
+     * 这次「要换号」的原因（2026-12-08，docs/78）。**只用于日志**，不影响换号动作：
+     * - `sampled`：读到一份新鲜帧 ⇒ 这份采样已取到，主动去要下一份（新语义）；
+     * - `stale`：读到陈旧帧 / `time≤0` ⇒ 这份是废的，必须换；
+     * - `ttl`：串号用满 [BridgeContract.RT_SERIAL_TTL_MS] 仍无数据（else 分支）。
+     */
+    @Volatile private var rtNewSerialReason = ""
 
     /**
      * 本进程**累计换号（重新触发）次数**（2026-12-06，`docs/67` D3 的计量依据）。
@@ -614,6 +624,7 @@ object WatchRequest {
             rtLastPollAt = 0L
             rtLastOutcome = null
             rtNeedNewSerial = false
+            rtNewSerialReason = ""
         }
     }
 
@@ -640,8 +651,9 @@ object WatchRequest {
             }
             rtLastTriggerTryAt = now
             val oldSerial = rtSerial
-            // 必须在清 `rtNeedNewSerial` 之前捕获：它区分「主动作作废旧号」与「TTL 到点换号」
+            // 必须在清 `rtNeedNewSerial` 之前捕获：它区分「主动作废旧号」与「TTL 到点换号」
             val staleForced = rtNeedNewSerial
+            val reason = if (staleForced) rtNewSerialReason else "ttl"
             val waitedMs = if (oldSerial != null) now - rtTriggeredAt else 0L
             val s = guardedStep(leftMs) { rtRequest(cred) }
             if (s == null) {
@@ -657,12 +669,15 @@ object WatchRequest {
             rtLastPollAt = 0L
             rtLastOutcome = null
             rtNeedNewSerial = false
+            rtNewSerialReason = ""
             rtSerialSeq++
             EventLog.debug(
                 "RT_SESSION",
                 when {
                     oldSerial == null -> "新触发 serial=…${s.takeLast(4)}（本次窗口第一帧）"
-                    staleForced -> "上一份快照陈旧/无时间戳 → 换号重新触发 serial=…${s.takeLast(4)}" +
+                    reason == "sampled" -> "已采到一份新鲜帧 → 作废旧号换新触发 serial=…${s.takeLast(4)}" +
+                        "（现号用了 ${waitedMs}ms）"
+                    reason == "stale" -> "上一份快照陈旧/无时间戳 → 换号重新触发 serial=…${s.takeLast(4)}" +
                         "（现号只用了 ${waitedMs}ms）"
                     else -> "serial 用满 ${waitedMs}ms 无新数据 → 重新触发 serial=…${s.takeLast(4)}"
                 },
@@ -672,11 +687,14 @@ object WatchRequest {
     }
 
     /**
-     * 打一次 `vehicleRealTimeResult`（受 1.5 s 节流）。
+     * 打一次 `vehicleRealTimeResult`（受 [BridgeContract.RT_POLL_GAP_MS] 节流，2026-12-08 起 1 s）。
      *
-     * 节流不是"省流量"，是**纠错**：车把数据推上云要 3~6 s，1 s 一次的 result 只会在
-     * 同一份空壳上反复空转，还会把云端推向限流。节流期内直接交回上一次的结论
+     * 节流不是"省流量"，是**纠错**：同一 tick 内重复调用会在同一份空壳上反复空转，
+     * 还会把云端推向限流。节流期内直接交回上一次的结论
      * （[FetchOutcome.NoData] 的 `sessionAgeMs` 会重新算），调用方不会因此空转。
+     *
+     * 【与换号的关系】本方法**只读**，不触发上传；读到帧后由下方的「见帧即换」置
+     * `rtNeedNewSerial`，真正的换号发生在下一次 `ensureSerial`（受 3 s 地板约束）。
      *
      * @param force 忽略节流（模块 App 手动"获取车况"按钮用）
      */
@@ -693,12 +711,23 @@ object WatchRequest {
                 }
             }
             val o = guardedStep(leftMs) { rtResult(cred, serial) } ?: FetchOutcome.Failed("budget")
-            // 陈旧/无时间戳快照 ⇒ 作废串号，下一轮换新触发（同一串号只会一直回同一份快照）
+            // ★ 2026-12-08（docs/78，用户拍板）：**拿到任何一帧都作废串号**，下轮换新触发。
+            //
+            // 云端对同一个 requestSerial 只回「那一次采样」的快照，不会因为多问几遍就变新
+            // （第三方 qinl-car 3.26.116 实测：同一串号连查 60 次只有 1 次采样，见
+            // WatchCloud.kt:698 的 3.20.38 注释）。所以「读到一帧」等于「这份采样已经取到」，
+            // 必须立刻去要下一份，而不是把它留在串号里反复回放。
+            //
+            // 改前只在「陈旧 / time≤0」时置位，**新鲜帧反而继续复用同一串号** —— 于是整个
+            // TTL 窗口（10 s）里反复读到的是同一份帧，采样密度被压在 10~17 s（docs/61）。
+            // docs/78 实测：改成「见帧即换」后，40 s 拿到 5 份新鲜帧，步进 5~6 s。
             if (o is FetchOutcome.Frame) {
                 val age = System.currentTimeMillis() / 1000 - o.frame.timeSec
-                if (o.frame.timeSec <= 0L || age > BridgeContract.FRAME_MAX_AGE_POWER_SEC) {
-                    rtNeedNewSerial = true
-                }
+                val stale = o.frame.timeSec <= 0L || age > BridgeContract.FRAME_MAX_AGE_POWER_SEC
+                rtNeedNewSerial = true
+                // 区分两种作废原因，只用于日志（换号动作本身相同）：
+                //   sampled = 采到新鲜帧，主动去要下一份；stale = 拿到的是废帧/无时间戳
+                rtNewSerialReason = if (stale) "stale" else "sampled"
             }
             rtLastPollAt = System.currentTimeMillis()
             rtLastOutcome = o
@@ -710,9 +739,9 @@ object WatchRequest {
      * **纯读**（5.0.17，2026-12-06）：只用当前已有 serial 查一次结果，
      * **不触发、不换号、不作废串号、不更新节流时间**。
      *
-     * 【与 `pollStatus` 的区别】`pollStatus` 走 `ensureSerial`：TTL 到点会换号，
-     * 读到陈旧/无时间戳快照还会置 `rtNeedNewSerial` ⇒ 下一发必然重新触发。
-     * 那套语义是**生产取帧**要的（"这份帧废了，去要新的"），但它使
+     * 【与 `pollStatus` 的区别】`pollStatus` 走 `ensureSerial`，且 2026-12-08 起
+     * 「**读到任何一帧就作废串号**」（见 `pollOnce` 的「见帧即换」）⇒ 下一发必然重新触发。
+     * 那套语义是**生产取帧**要的（"这份采样取到了，去要下一份"），但它使
      * 「唤醒之后不换号到底能读到什么」这个问题**永远测不出来** —— 每次读都在换号，
      * 分不清新帧是唤醒带来的还是换号带来的。
      *

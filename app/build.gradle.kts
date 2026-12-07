@@ -315,8 +315,8 @@ android {
         //   那把 `BleAutoLock.reset()`，改 `onUnlockWithheld()`：只复位"已尝试"、不后移窗口起点。
         //   否则车停着上电时靠近一次被拦，本会话永久失去落锁能力，人走了车通电过夜。
         //   上电到底锁不锁，交给落锁那一刻的 pg 门禁复核（落锁下电关 ⇒ 只通知不锁）。
-        versionCode = 525
-        versionName = "5.0.25"
+        versionCode = 526
+        versionName = "5.0.26"
 
 
         // 体积（2026-11-23）：只保留 arm64-v8a。
