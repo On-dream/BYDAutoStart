@@ -96,59 +96,37 @@ object StatusPoller {
     /** 只为「被地板挡下」的日志去重（按 lastAwakeAt 记，一个地板窗口只记一条）。 */
     @Volatile private var awakeSkipLoggedAt = 0L
 
-    /**
-     * 开窗期节拍已经打到第几发（0 = 还没打）。
-     *
-     * 用 tick 做节拍器而不是另起一个定时器：tick 本来就是 1 s 一次、窗口关闭时自动停，
-     * 另起线程反而要多管一份生命周期。代价是节拍精度等于轮询间隔（1 s），
-     * 对 10 s 的周期无所谓。
-     */
-    @Volatile private var cadenceIdx = 0
+    // 【2026-12-08 5.1.5】这里原本是 `cadenceIdx` + `maybeCadenceAwake()`
+    // （命令后 +3 s 起、每 5 s 一发的固定节拍）。用户要求改为「每一次取帧前先打一发唤醒」
+    // ⇒ 节拍器整体删除，理由与实测证据见 `tick()` 里的注释与 `docs/88`。
+    // `WindowManager.wakeCadenceMs` / `wakeCadenceMaxIdx()` 仍保留（`maybeAwake` 用它判
+    // "本窗走节拍、不走自愈"，虽然节拍已不存在，但保留该判断可让 maybeAwake 继续不介入）。
 
     /**
-     * 开窗期唤醒节拍（`docs/67` D7/D8）：**命令后 +3 s 起，每 5 s 一发，抓到门开即停**。
+     * 本轮（周期）的起始时刻；`0` = 本轮已结束 / 尚未开始。
      *
-     * 【为什么不复用 [maybeAwake]】那套是按"读到陈旧帧/暂无数据"临时起意的，
-     * 用车状态决定打不打；这里要的是**固定节拍**，与读没读到数据无关 ——
-     * 因为实测（`docs/65` P3）命令后车本来就在按自己的节拍产数，读不到不代表车没醒。
-     *
-     * 【与 +3 s 上电复核唤醒的关系】两者共用一个 3 s 去重地板（[WakeGate]），
-     * 谁先到谁发：例如 +8 s 的节拍与 +5 s 的复核唤醒只隔 3 s ⇒ 边缘情况会被去重。
-     *
-     * 【周期 2026-12-06 由 10 s 改为 5 s】依据与"知情选择"的书面记录见
-     * `BridgeContract.WAKE_CADENCE_PERIOD_MS` 的注释与 `docs/71` §7。
-     * `docs/66` 的"无剂量-反应"与 `docs/71` 的"4 发唤醒→4 份新帧"尚未调和，
-     * 本次是用户要求先改后验，这里的注释只为将来复盘留锚点。
+     * 【2026-12-08 5.1.6 周期制】一轮 = 换号 + 唤醒 → 只读不催 → 拿到有效车况或满 10 s。
+     * 见 [tick] 里的口径说明。
      */
-    private fun maybeCadenceAwake(cred: Credential?, now: Long) {
-        val period = WindowManager.wakeCadenceMs
-        if (period <= 0L) return
-        // D9：夜间未开「夜间可用」⇒ 连节拍也停（正常路径下这种窗口根本开不出来，
-        // 这条只为覆盖"开窗途中用户刚把夜间可用关掉"这一种边角）
-        if (BleConfig.nightBlocked()) return
-        // 已经命中并下发 ⇒ 立刻停（D8：抓到门=1 不必再唤醒，马上要上电了）
-        if (WindowManager.alreadySent) return
-        val elapsed = now - WindowManager.windowStartTs
-        val since = elapsed - BridgeContract.WAKE_CADENCE_FIRST_MS
-        if (since < 0L) return
-        val idx = (since / period).toInt() + 1
-        if (idx <= cadenceIdx) return
-        cadenceIdx = idx
-        // idx 从 1 开始；上限按窗口长度动态算（60 s + 5 s 档 ⇒ +3/+8/+13/…/+58 共 12 发）
-        val maxIdx = WindowManager.wakeCadenceMaxIdx(period, BridgeContract.WAKE_CADENCE_FIRST_MS)
-        if (idx > maxIdx) {
-            if (idx == maxIdx + 1) {
-                EventLog.debug(
-                    "AWAKE",
-                    "开窗期唤醒已打满 $maxIdx 发（窗口 ${WindowManager.windowSpanSec} s、每 "
-                        + "${period / 1000}s 一发），本窗不再补",
-                )
-            }
-            return
-        }
-        WindowManager.markAwakeCalled()
-        WakeGate.awake(cred, "开窗期第 $idx 发（命令后 ${elapsed / 1000}s，每 ${period / 1000}s 一发）")
-    }
+    @Volatile private var cycleStartAt = 0L
+
+    /** 上一轮起始时刻（只用于 [BridgeContract.POLL_CYCLE_MIN_MS] 起始地板）。 */
+    @Volatile private var lastCycleStartAt = 0L
+
+    /** 本窗第几轮（只进日志，便于按轮复盘）。 */
+    @Volatile private var cycleNo = 0
+
+    /**
+     * 「这一轮拿到有效车况了吗」（2026-12-08 用户口径）。
+     *
+     * 判据 = `time>0` **且** 门/锁值不是 `null` —— 即云端确实有一份属于这辆车的、带全套
+     * 字段的记录，而不是 `time=0` 的空壳帧（空壳里门/锁都是 0/null，用它结束一轮等于空转）。
+     *
+     * ⚠️ **不要求新鲜**（用户明确口径）。所以云端回放冻结快照时它同样成立 ——
+     * 这正是两轮之间必须有 [BridgeContract.POLL_CYCLE_MIN_MS] 地板的原因。
+     */
+    private fun isUsableFrame(f: StatusFrame): Boolean =
+        f.timeSec > 0L && f.leftFrontDoor != null && f.doorLockFL != null
 
     @Synchronized
     fun start() {
@@ -158,9 +136,15 @@ object StatusPoller {
             return
         }
         val interval = ConfigStore.pollIntervalMs.toLong().coerceAtLeast(500)
-        cadenceIdx = 0
+        cycleStartAt = 0L
+        lastCycleStartAt = 0L
+        cycleNo = 0
         future = NetExecutor.scheduleWithDelay({ tick() }, 0, interval)
-        EventLog.debug("POLL", "轮询启动：interval=${interval}ms（result 请求另有 1.5 s 节流）")
+        EventLog.debug(
+            "POLL",
+            "轮询启动：interval=${interval}ms（周期制：每轮换号+唤醒一次，"
+                + "满 ${BridgeContract.POLL_CYCLE_MAX_MS / 1000}s 或拿到有效车况即开下一轮）",
+        )
     }
 
     @Synchronized
@@ -170,7 +154,10 @@ object StatusPoller {
         } catch (_: Throwable) {
         } finally {
             future = null
-            cadenceIdx = 0
+            // 周期状态随窗口一起清零：下一个窗口必须从「第 1 轮」重新开始
+            cycleStartAt = 0L
+            lastCycleStartAt = 0L
+            cycleNo = 0
         }
         // 关窗即清取帧会话：下一个窗口必须从新触发开始，不能复用上一个窗口的结论
         try {
@@ -208,17 +195,86 @@ object StatusPoller {
                 EventLog.error("POLL", "StatusSource 未注入（WatchRequest 未就绪）")
                 return
             }
-            // 开窗期唤醒节拍（**2026-12-08 起四条链都带**：App / NFC / 三击 / BLE，
-            // 见 `WindowManager.onUnlock` 的 wakeCadenceMs 注释；旧口径「只有 BLE」已作废）
-            maybeCadenceAwake(cred, now)
+            // ★ 2026-12-08（5.1.6，用户口径）：改成**周期制**，不再是「每个 tick 都唤醒」。
+            //
+            //   一轮 = 【换新号 + 打一发唤醒】→ 之后每个 tick **只取帧、不再唤醒** →
+            //          拿到一份「有效车况」或满 [BridgeContract.POLL_CYCLE_MAX_MS] ⇒ 本轮结束
+            //          → 下一 tick 开新一轮。
+            //
+            // 【为什么】`remoteAwakeRequest` 的语义是「让车端报一次」，一次唤醒对应一份新采样
+            // （实测 3~10 s，`docs/65` §7）；而 tick 是 1~2 s。5.1.5 那种「每读一次就催一次」
+            // 60 s 窗要打约 30 发，绝大多数催在车端还没报完的空档上。周期制把「读」与「催」解耦：
+            // 一轮只催一次，中间靠多读去接那份采样。
+            //
+            // 【每轮都换号】用户明确要求。新号绑定的是「这一轮唤醒之后」的采样；复用旧号只会
+            // 回放唤醒前的快照 —— 17:02 与 19:50 两次 33~34 s 盲区都是这个成因
+            // （`docs/81` / `docs/87`）。
+            //
+            // ⚠️ 【两轮之间有 3 s 地板】= 既有换号地板 `RT_TRIGGER_MIN_GAP_MS`。
+            // 没有它会出事：云端回放冻结快照时那一帧**也算**「有效车况」（`time>0`、
+            // 门=0、锁=2 全部非 null）⇒ 1~2 s 就结束一轮 ⇒ 换号/唤醒打成风暴，
+            // 而「换号快于车机上传窗口」正是 5.0.26 失败的成因（`docs/68`）。
+            // 真要更密可调小 [BridgeContract.POLL_CYCLE_MIN_MS]，但换号仍会被换号地板挡住。
+            //
+            // 停止条件只剩两条：① 已命中并下发（马上要上电了）② 夜间未开「夜间可用」。
+            if (!WindowManager.alreadySent && !BleConfig.nightBlocked()) {
+                val needNewCycle = cycleStartAt <= 0L ||
+                    (now - cycleStartAt >= BridgeContract.POLL_CYCLE_MAX_MS)
+                val sinceLastStart =
+                    if (lastCycleStartAt <= 0L) Long.MAX_VALUE else now - lastCycleStartAt
+                if (needNewCycle && sinceLastStart >= BridgeContract.POLL_CYCLE_MIN_MS) {
+                    // 换号放在唤醒之前：新号必须绑「唤醒之后」的采样（docs/87 的教训）
+                    src.reset()
+                    cycleStartAt = now
+                    lastCycleStartAt = now
+                    cycleNo++
+                    val woke = WakeGate.awake(cred, "第 $cycleNo 轮（换新号后）", force = true)
+                    if (woke) WindowManager.markAwakeCalled()
+                    EventLog.debug(
+                        "POLL",
+                        "第 $cycleNo 轮开始：已换新号 + " + (if (woke) "已唤醒" else "唤醒未发出")
+                            + "，本轮到拿到有效车况或满 "
+                            + "${BridgeContract.POLL_CYCLE_MAX_MS / 1000} s 为止（期间只读不催）",
+                    )
+                }
+            }
             when (val o = src.poll(cred, budget)) {
-                is FetchOutcome.Frame -> onFrame(cred, o.frame, now)
+                is FetchOutcome.Frame -> {
+                    onFrame(cred, o.frame, now)
+                    // 拿到有效车况 ⇒ 本轮结束，下一 tick 开新一轮（换号 + 唤醒）。
+                    // 「有效」= time>0 且门/锁值非 null（用户口径，**不要求新鲜**）——
+                    // 空壳帧（time=0）不算，否则云端一沉默就会空转到 10 s 上限。
+                    if (cycleStartAt > 0L && isUsableFrame(o.frame)) {
+                        cycleStartAt = 0L
+                        EventLog.debug(
+                            "POLL",
+                            "第 $cycleNo 轮结束：已拿到有效车况（time=${o.frame.timeSec}，"
+                                + "门=${o.frame.leftFrontDoor}，锁=${o.frame.doorLockFL}）"
+                                + "，下一 tick 开新一轮",
+                        )
+                    }
+                }
                 is FetchOutcome.NoData -> onNoData(cred, o, now)
                 is FetchOutcome.Rejected -> onRejected(o.code)
-                is FetchOutcome.Failed -> EventLog.warn(
-                    "NET_TIMEOUT",
-                    "取车况失败（${o.stage}），本 tick 不判定、不下发",
-                )
+                // ★ 2026-12-08（用户要求）：`stage == "trigger"` **不是故障**，降级 DEBUG。
+                //
+                // 它只说明「换号被 [BridgeContract.RT_TRIGGER_MIN_GAP_MS] 地板挡回了一次」——
+                // 周期制里这是**预期内**的节奏事件（尤其本轮起始之后夹着一发唤醒 HTTP，
+                // 落点差几十毫秒就会踩到地板）。挂在 `NET_TIMEOUT` 的 WARN 上会和真正的
+                // 网络故障混在一起，排查时极易被误读成「网络超时导致没取到车况」。
+                // 真正的网络/HTTP/解密故障仍走 WARN。
+                is FetchOutcome.Failed -> if (o.stage == "trigger") {
+                    EventLog.debug(
+                        "RT_SESSION",
+                        "本轮换号被地板挡下（距上次触发不足 "
+                            + "${BridgeContract.RT_TRIGGER_MIN_GAP_MS}ms），本 tick 不取帧",
+                    )
+                } else {
+                    EventLog.warn(
+                        "NET_TIMEOUT",
+                        "取车况失败（${o.stage}），本 tick 不判定、不下发",
+                    )
+                }
             }
         } catch (t: Throwable) {
             EventLog.warn("POLL_ERR", "轮询内部异常：${t.javaClass.simpleName}")

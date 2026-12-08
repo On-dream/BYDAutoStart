@@ -315,8 +315,15 @@ android {
         //   那把 `BleAutoLock.reset()`，改 `onUnlockWithheld()`：只复位"已尝试"、不后移窗口起点。
         //   否则车停着上电时靠近一次被拦，本会话永久失去落锁能力，人走了车通电过夜。
         //   上电到底锁不锁，交给落锁那一刻的 pg 门禁复核（落锁下电关 ⇒ 只通知不锁）。
-        versionCode = 533
-        versionName = "5.1.3"
+        // 5.1.8（2026-12-08 21:5x）：① 换号地板 RT_TRIGGER_MIN_GAP_MS 3 s → 2.5 s；
+        //   ② 两轮最小间隔 POLL_CYCLE_MIN_MS 3.5 s → 3.0 s（必须同步，否则只降地板等于没改）；
+        //   ③ StatusPoller 里 stage=="trigger" 的失败日志从 WARN/NET_TIMEOUT 降为 DEBUG。
+        // 5.1.9（2026-12-08 22:4x）：A4 上电复核改周期制（用户拍板选项 A）——
+        //   一轮 = 换新号 + 一发唤醒(force) → 每 1 s 只读不催 → 新鲜帧(age≤30s)或满 10 s 结束；
+        //   60 s 总预算不变；「本轮有效」判据要求新鲜（与开窗侧「不要求新鲜」有意不同）；
+        //   删掉 verifyRetry 形态的「唯一一发 +3 s 兜底唤醒」。
+        versionCode = 539
+        versionName = "5.1.9"
 
 
         // 体积（2026-11-23）：只保留 arm64-v8a。

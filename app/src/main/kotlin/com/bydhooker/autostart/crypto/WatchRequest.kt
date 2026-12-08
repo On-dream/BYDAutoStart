@@ -38,6 +38,16 @@ object WatchRequest {
     /** 请求/响应外层信封首字符（E 路线【实测】：请求前缀 F）。 */
     private const val REQ_PREFIX = "F"
 
+    /**
+     * 命令受理后那一发唤醒的超时（5.1.4，2026-12-08）。
+     *
+     * 它跑在下发命令的同步链路上（`CommandSender` 的 `code=0` 分支之后），
+     * 阻塞多少就直接推迟多少开窗时间，所以**不能**沿用默认的 5 s/8 s。
+     * 19:50 实测这一发几乎立即返回 200；失败也不影响命令本身（命令早已受理）。
+     */
+    private const val AWAKE_CMD_CONNECT_MS = 1_000
+    private const val AWAKE_CMD_READ_MS = 2_500
+
     @Volatile var statusSource: StatusPoller.StatusSource? = null
         private set
 
@@ -667,9 +677,42 @@ object WatchRequest {
      * 而命令下发与取帧/复核**总是同一进程**（BLE→bluetooth、三击→system_server、
      * 官方 App→host），所以本方法在进程内生效即可，无需跨进程通知。
      *
+     * ★ **5.1.4（2026-12-08 用户要求）：先打一发唤醒，再换号。**
+     *
+     * 【为什么顺序不能反】一条串号绑的是**某一刻的采样**。旧实现只换号不唤醒，
+     * 第一发唤醒要等 `StatusPoller` 的 +3 s 节拍 —— 也就是「先绑号（唤醒前）→ 3~4 s 后才让车端醒」，
+     * 新号绑到的仍然是唤醒前的旧采样。
+     *
+     * 【证据·19:50 实车】解锁 19:50:20.0 换号 `…D768`；第一发唤醒 19:50:25（+4 s）。
+     * 接下来 29 秒、15 次读，`…D768` 全部回放 19:25:17 的旧帧（age 1503→1532 s），
+     * 门值全程超龄 ⇒ 用户 6 秒后开门完全没被抓到。直到 `serial 用满 30738 ms` 换 `…67A7`，
+     * 19:50:54 才拿到第一份新帧（新号 + 3 s）。
+     *
+     * 【超时为什么单独压短】本方法在命令下发链路上（`CommandSender.sendCommand` 的
+     * `code=0` 分支），同步阻塞会直接拖慢 `sendUnlock` 返回 ⇒ 开窗延后。
+     * 唤醒只是"让车端开始动"，失败不该影响命令结果，故用 1 s/2.5 s 的短超时，
+     * 最坏阻塞 3.5 s（正常 <0.5 s；19:50 实测那一发几乎立即 200）。
+     *
      * @param label 中文动作名，只用于日志
+     * @param cred  凭据；为 null 时跳过唤醒（只换号，退回 5.0.28 行为）
+     * @param wake  是否在换号前先打一发唤醒。**只有「解锁」该传 true** ——
+     *              后续要靠 door 值判开门上电，车端越早开始采样越好；上电/落锁时车已醒，
+     *              多打一发只会白等一个 HTTP 往返、拖慢复核链。
      */
-    fun onCommandAccepted(label: String) {
+    fun onCommandAccepted(label: String, cred: Credential? = null, wake: Boolean = false) {
+        if (wake && cred != null) {
+            val ok = try {
+                withTimeout(AWAKE_CMD_CONNECT_MS, AWAKE_CMD_READ_MS) { awake(cred) }
+            } catch (t: Throwable) {
+                EventLog.debug("AWAKE", "命令后唤醒异常：" + t.javaClass.simpleName)
+                false
+            }
+            EventLog.info(
+                "RT_SESSION",
+                "$label 已受理 → 先打一发唤醒（" + (if (ok) "已发出" else "发送失败，不阻塞换号")
+                    + "），再作废串号",
+            )
+        }
         resetRtSession()
         // 命令是本进程最高优先级的换号理由：允许它插队一次 3 s 换号地板
         // （地板是为"网络一断就每 tick 打一次"设计的，不该挡住紧跟命令的换号）

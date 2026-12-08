@@ -148,6 +148,22 @@ public class NfcWakeProvider extends ContentProvider {
             return r;
         }
 
+        // 2026-12-08（5.1.7）：只读的「开窗 60 s」模拟，用来验证周期制（docs/89）。
+        // 只走 watch 三条只读接口（换号/唤醒/取帧），**不经过 Gate、不下发任何车控**。
+        if ("sim_window".equals(method)) {
+            if (!CmdProbe.callerAllowed()) {
+                out.putBoolean(NfcChannel.RESULT_OK, false);
+                out.putString(NfcChannel.RESULT_TEXT,
+                        "拒绝：调用方 uid=" + android.os.Binder.getCallingUid() + "（仅允许 root/shell）");
+                return out;
+            }
+            String text = WindowSim.start(ctx, arg);
+            out.putBoolean(NfcChannel.RESULT_OK, !text.startsWith("ERR"));
+            out.putString(NfcChannel.RESULT_TEXT, text);
+            log("SIM_CMD", text);
+            return out;
+        }
+
         if (!NfcChannel.METHOD_NFC.equals(method) || extras == null) {
             out.putBoolean(NfcChannel.RESULT_OK, false);
             return out;

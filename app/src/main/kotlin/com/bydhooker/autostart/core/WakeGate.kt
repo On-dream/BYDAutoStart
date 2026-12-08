@@ -23,17 +23,33 @@ object WakeGate {
     /** 上一次**真正发出**唤醒的时刻（0 = 本进程还没发过）。 */
     @Volatile private var lastAt = 0L
 
+    /**
+     * `force = true` 时的最小间隔（2026-12-08，5.1.5）。
+     *
+     * 它**不是节拍**，只防「轮询间隔被配得极小」（`pollIntervalMs` 下限 500 ms）时
+     * 打成请求风暴。正常配置（2 s tick）下永远不生效 —— 也就是「每次取帧前都能发出去」。
+     */
+    private const val FORCE_MIN_GAP_MS = 1_000L
+
+    /** 配对模式（`force`）下发唤醒用的短超时，见 [awake] 里的说明。 */
+    private const val FORCE_AWAKE_CONNECT_MS = 1_000
+    private const val FORCE_AWAKE_READ_MS = 2_000
+
     /** 距上次真正发出过了多久（ms）；没发过返回 Long.MAX_VALUE。 */
     fun sinceLastMs(now: Long = System.currentTimeMillis()): Long =
         if (lastAt <= 0L) Long.MAX_VALUE else (now - lastAt).coerceAtLeast(0L)
 
     /**
-     * 发一发唤醒（含 3 s 去重地板）。
+     * 发一发唤醒（默认含 3 s 去重地板）。
      *
-     * @param why 中文原因，进日志
+     * @param why   中文原因，进日志
+     * @param force 2026-12-08（5.1.5）：**跳过 3 s 去重地板**，只保留 1 s 的防重复。
+     *              「每一次取帧前先打一发唤醒」用的就是这个模式 —— 那时唤醒与取帧是一一配对的，
+     *              3 s 地板会把 1~2 s 的 tick 挡掉一半，反而退化成"隔次唤醒"。
      * @return true = 真的发出去了一发；false = 被去重 / 无凭据 / 网络失败
      */
-    fun awake(cred: Credential?, why: String): Boolean {
+    @JvmOverloads
+    fun awake(cred: Credential?, why: String, force: Boolean = false): Boolean {
         if (cred == null) {
             EventLog.warn("AWAKE", "无凭据，跳过唤醒（$why）")
             return false
@@ -46,17 +62,28 @@ object WakeGate {
         // 而退化（车速未知 ⇒ 下电拒绝），属于把节能做成了功能缺失。
         val now = System.currentTimeMillis()
         val since = sinceLastMs(now)
-        if (since < BridgeContract.WAKE_DEDUP_MS) {
+        val floor = if (force) FORCE_MIN_GAP_MS else BridgeContract.WAKE_DEDUP_MS
+        if (since < floor) {
             EventLog.debug(
                 "AWAKE",
-                "跳过唤醒（$why）：距上次 ${since}ms，未满 ${BridgeContract.WAKE_DEDUP_MS}ms 去重地板",
+                "跳过唤醒（$why）：距上次 ${since}ms，未满 ${floor}ms 地板"
+                    + if (force) "（取帧配对模式）" else "（去重）",
             )
             return false
         }
         lastAt = now
         EventLog.info("AWAKE", "唤醒车端：$why")
         val ok = try {
-            WatchRequest.awake(cred)
+            // 配对模式跑在每个 tick 里、与取帧串行，一旦按默认 5 s/8 s 超时，一次卡顿就能
+            // 把 tick 拖到十几秒 ⇒ 采样密度暴跌。故 force 时用 1 s/2 s 的短超时：
+            // 唤醒只是"让车端开始动"，没发出去下一 tick 还会再发，不值得等。
+            if (force) {
+                WatchRequest.withTimeout(FORCE_AWAKE_CONNECT_MS, FORCE_AWAKE_READ_MS) {
+                    WatchRequest.awake(cred)
+                }
+            } else {
+                WatchRequest.awake(cred)
+            }
         } catch (t: Throwable) {
             false
         }

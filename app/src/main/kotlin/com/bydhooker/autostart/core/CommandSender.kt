@@ -6,6 +6,7 @@ import com.bydhooker.autostart.crypto.WatchRequest
 import com.bydhooker.autostart.island.IslandEvent
 import com.bydhooker.autostart.island.IslandReporter
 import com.bydhooker.autostart.model.Credential
+import com.bydhooker.autostart.model.FetchOutcome
 import java.util.UUID
 
 /**
@@ -40,6 +41,17 @@ object CommandSender {
         "vin", "tboxVersion", "requestSerial", "autoType", "commandPwd",
         "commandType", "controlParamsMap", "source", "version", "deviceType",
     )
+
+    /**
+     * 复核取帧的最小剩余预算：低于它就不再发请求。
+     *
+     * 与 `StatusPoller.MIN_FETCH_BUDGET_MS` 同值同理由 —— 一次「rtRequest + rtResult」
+     * 的最短超时是 600/900 ms，预算 1 s 等于注定超时，只会多打一条误导性的失败日志。
+     */
+    private const val MIN_VERIFY_BUDGET_MS = 2_000L
+
+    /** 复核单次取帧的时间上限（12 s）：不让一帧卡顿吃掉整个 60 s 预算。 */
+    private const val MAX_VERIFY_FETCH_MS = 12_000L
 
     /**
      * remoteControl 内层字段集（10 个；每次调用生成新的 32 位大写 hex requestSerial）。
@@ -131,7 +143,9 @@ object CommandSender {
                 val code = res.body.optString("code", "")
                 if (code == "0") {
                     EventLog.info("SEND", "已下发${label}指令（$commandType）")
-                    onAccepted(label)
+                    // 只有「解锁」需要抢在换号前唤醒：后面要靠 door 值判开门上电，
+                    // 车端越早开始采样越好。上电/落锁此时车已醒，多打一发只会拖慢复核链。
+                    onAccepted(label, cred, wake = commandType == BridgeContract.CMD_UNLOCK)
                     true
                 } else {
                     EventLog.error("SEND_FAIL",
@@ -152,13 +166,17 @@ object CommandSender {
      * （`docs/80` §9：解锁后那条预热串号被按住 21 s，门值全程未知，第一次开门直接漏掉）。
      * 所以在 `code=="0"` 的这一刻换号，让下一发读到命令后的新采样。
      *
+     * ⭐ **5.1.4（2026-12-08）：换号之前先打一发唤醒** —— 串号绑的是「某一刻的采样」，
+     * 唤醒晚于换号 3~4 秒时，新号绑到的仍是唤醒前的采样（19:50 实车：`…D768` 29 秒 15 次
+     * 全回放 19:25:17 的旧帧）。顺序与超时细节见 `WatchRequest.onCommandAccepted`。
+     *
      * 展示/复核链都依赖它，任何异常都不能影响命令本身的结果 ⇒ 异常吞掉。
      */
-    private fun onAccepted(label: String) {
+    private fun onAccepted(label: String, cred: Credential, wake: Boolean = false) {
         try {
-            WatchRequest.onCommandAccepted(label)
+            WatchRequest.onCommandAccepted(label, cred, wake)
         } catch (t: Throwable) {
-            EventLog.debug("RT_SESSION", "命令后作废串号异常：${t.javaClass.simpleName}")
+            EventLog.debug("RT_SESSION", "命令后唤醒/作废串号异常：${t.javaClass.simpleName}")
         }
     }
 
@@ -197,7 +215,7 @@ object CommandSender {
                 val code = res.body.optString("code", "")
                 if (code == "0") {
                     EventLog.info("SEND", "已下发启动指令")
-                    onAccepted("上电")
+                    onAccepted("上电", cred, wake = false)
                     true
                 } else {
                     EventLog.error("SEND_FAIL",
@@ -212,13 +230,28 @@ object CommandSender {
     }
 
     /**
-     * A4 复核：下发后延时 [ConfigStore.verifyDelayMs] 起查，最多 [ConfigStore.verifyRetry] 次、
-     * 间隔 3 s、总上限 [BridgeContract.DEF_VERIFY_TIMEOUT_MS_M2]（20 s）。
-     * **同一线程串行**（不新建线程）；判定 = `powerGear == 3` 且数据龄 ≤ 30 s。
+     * A4 复核：**与开窗取帧同一套周期制**（2026-12-08 用户拍板「选项 A」，见 `docs/91`）。
      *
-     * 总上限说明：20 s 为 M2 实测修正（`getStatusNow` 单次 2.5-3 s，门缺失时走
-     * rtRequest + rtResult 两步），`15` §4.1 的 12 s（[BridgeContract.DEF_VERIFY_TIMEOUT_MS]）
-     * 为设计值，保留给 M1，待文档回写。
+     * 前置延时 [ConfigStore.verifyDelayMs] 后开始，之后每一轮：
+     *
+     * ```
+     * 一轮 = 换新号（resetRtSession） + 打一发唤醒（force）
+     *      → 每 1 s 只读不催 → 拿到「新鲜帧」或满 POLL_CYCLE_MAX_MS(10 s) ⇒ 本轮结束
+     * ```
+     *
+     * 总上限 [BridgeContract.DEF_VERIFY_TIMEOUT_MS_M2]（**60 s**），
+     * 判定 = `powerGear == 3` 且 `age ≤ FRAME_MAX_AGE_POWER_SEC`（30 s）。
+     *
+     * 【为什么改成周期制（旧实现：1.5 s 固定连读 + 只在 +3 s 补一发唤醒）】
+     * 旧实现有两个洞：① **唤醒只有一发**，+3 s 那发若碰上网络抖动就再也没有第二次，
+     * 剩下 57 s 全指望 `vehicleRealTimeRequest` 硬催；② 换号只有「采到新鲜帧」这一条被动路径，
+     * 换出来的号又不伴随唤醒 ⇒ 与 `docs/87` 修掉的那个坑同型（新号绑在唤醒前的采样上）。
+     * 开窗侧 60 s 实测 20 轮 / 20 发唤醒、每轮 2 000 ms 拿到新帧（`docs/90` §8），
+     * 复核没有理由用一套更弱的取帧方式。
+     *
+     * 【与开窗的唯一差别：「本轮有效」的判据更严】开窗侧 `isUsableFrame` **不要求新鲜**
+     * （用户口径），复核侧必须要求 `age ≤ 30 s` —— 否则云端回放冻结快照时第一读就结束本轮，
+     * 变成 1~2 s 换一次号、每轮都白烧（`docs/90` §4 实测的窗口头那一轮就是这个现象）。
      *
      * @return true 已确认上电；false = 未确认（落 VERIFY_PENDING，不算成功、不重试）
      */
@@ -242,7 +275,7 @@ object CommandSender {
         return ok
     }
 
-    /** 原复核逻辑，一个字未改；返回值由 [verify] 统一转成岛事件。 */
+    /** 复核主体（周期制，2026-12-08 5.1.9 重写）；返回值由 [verify] 统一转成岛事件。 */
     private fun verifyInternal(cred: Credential): Boolean {
         val startTs = System.currentTimeMillis()
         val delayMs = ConfigStore.verifyDelayMs.toLong().coerceAtLeast(500L)
@@ -251,70 +284,141 @@ object CommandSender {
         } catch (_: InterruptedException) {
             return false
         }
-        // 窗口内**持续轮询**（不再受 verifyRetry 次数限制）：实测车端执行 6 s 内
-        // 常常还没上电，固定 3 次会在车真正上电前就放弃 → 误报 VERIFY_PENDING。
-        //
-        // 2026-12-06（docs/67 D7）：命令后 **+3 s 补一发唤醒**，作为"前几秒全是空壳帧/
-        // code=29"的兜底。复核本身仍然下发即开跑（不等唤醒）——实测首帧要 3~10 s 才上来
-        // （docs/65 §7），若等唤醒再查，等于白扔 10 s 预算。
-        var woke = false
-        var tries = 0
-        while (System.currentTimeMillis() - startTs <= BridgeContract.DEF_VERIFY_TIMEOUT_MS_M2) {
-            val elapsedNow = System.currentTimeMillis() - startTs
-            if (!woke && elapsedNow >= BridgeContract.WAKE_POWER_VERIFY_MS) {
-                woke = true
-                WakeGate.awake(cred, "上电复核兜底（命令后 "
-                    + (BridgeContract.WAKE_POWER_VERIFY_MS / 1000) + "s）")
+        // 周期状态（与 StatusPoller.tick 同一套口径，常量全部复用 BridgeContract）
+        var cycleNo = 0
+        var readInCycle = 0
+        var cycleStartAt = 0L
+        var lastCycleStartAt = 0L
+        while (true) {
+            val now = System.currentTimeMillis()
+            val remain = BridgeContract.DEF_VERIFY_TIMEOUT_MS_M2 - (now - startTs)
+            if (remain <= MIN_VERIFY_BUDGET_MS) break
+
+            // ① 开新一轮：换新号 → 再唤醒（顺序不能反，`docs/87`）
+            val cycleOver = cycleStartAt <= 0L ||
+                now - cycleStartAt >= BridgeContract.POLL_CYCLE_MAX_MS
+            val sinceLastStart =
+                if (lastCycleStartAt <= 0L) Long.MAX_VALUE else now - lastCycleStartAt
+            if (cycleOver && sinceLastStart >= BridgeContract.POLL_CYCLE_MIN_MS) {
+                // 命令已经改变了车辆状态，旧号绑的是命令前的采样 —— 必须换新号（`docs/81`）
+                WatchRequest.resetRtSession()
+                cycleStartAt = now
+                lastCycleStartAt = now
+                cycleNo++
+                readInCycle = 0
+                val woke = WakeGate.awake(cred, "上电复核第 $cycleNo 轮（换新号后）", force = true)
+                EventLog.debug(
+                    "VERIFY",
+                    "第 $cycleNo 轮开始：已换新号 + " + (if (woke) "已唤醒" else "唤醒未发出")
+                        + "，本轮到拿到新鲜帧或满 "
+                        + "${BridgeContract.POLL_CYCLE_MAX_MS / 1000} s 为止（期间只读不催）",
+                )
             }
-            try {
-                // 复核走 M2 轻量取帧（rt 两步 + 短轮询），数据源与下发前判定一致
-                val frame = WatchRequest.fetchFreshStatus(cred, maxTries = 2)
-                if (frame != null) {
-                    val age = System.currentTimeMillis() / 1000 - frame.timeSec
-                    // 观测日志：复核期间到底取到什么（2026-11-09 实测出现「车已上电但
-                    // 20 s 未确认」，此前盲查无据——补上每轮探针）。
-                    // 同时输出 doorLock / vehicleState：为「等解锁成功再上电」确定
-                    // 「解锁已完成」的可观测判据（doorLock=2 为已锁，E 路线实测）。
-                    // time 绝对值一并落日志：用于判断 age 是否可信
-                    // （若车机休眠时 time 仍每秒变化 → 该 time 是服务端时间，
-                    //  G-3 新鲜度判定失效；2026-11-09 09:00 出现 age=0s 而
-                    //  powerGear 20 s 不变的可疑组合）
-                    //
-                    // ★ 2026-12-08（docs/81 §5）：`time=0` 的空壳帧**单独打一行**。
-                    // 旧实现不区分，直接把字段 0 打出来 —— 2026-12-08 日志里出现
-                    // `复核：age=1796700686s，time=0，powerGear=0，doorLock=0`，
-                    // 读起来像「未上电」，实测只是车机还没上报（下一发就 `powerGear=3`）。
-                    // 判据本来就把这种帧挡掉了（见下面的 `powerGear == 3 && age <= 30`），
-                    // 这里只改日志口径，与 BLE 落锁复核的写法对齐。
-                    tries++
-                    if (frame.timeSec <= 0L) {
+
+            // ② 读一次（只读不催）。maxTries=2 只用于「单次网络失败后隔 800 ms 再试」，
+            //    拿到帧 / 空壳 / 被拒都立即返回，不改变轮的节奏。
+            //
+            //    用 [WatchRequest.pollStatus] 而不是 `fetchFreshStatus`：后者把「为什么没帧」
+            //    抹成 null，而 `stage=="trigger"`（换号被地板挡下）在本轮的**空档 tick** 里
+            //    是预期事件（轮刚结束、MIN 地板还没到），打「取帧失败」会误导排查
+            //    —— 与 `docs/90` 给 StatusPoller 降级 DEBUG 的是同一个坑。
+            val outcome = try {
+                WatchRequest.pollStatus(
+                    cred,
+                    budgetMs = minOf(remain.toLong(), MAX_VERIFY_FETCH_MS),
+                    maxTries = 2,
+                )
+            } catch (_: Throwable) {
+                FetchOutcome.Failed("exception")
+            }
+            val frame = when (outcome) {
+                is FetchOutcome.Frame -> {
+                    readInCycle++
+                    outcome.frame
+                }
+                is FetchOutcome.NoData -> {
+                    readInCycle++
+                    EventLog.debug(
+                        "STATUS",
+                        "复核 第 $cycleNo 轮 读#$readInCycle：车况无时间戳（time=0，车机未上报）" +
+                            "→ 不采信",
+                    )
+                    null
+                }
+                is FetchOutcome.Rejected -> {
+                    readInCycle++
+                    EventLog.debug(
+                        "STATUS",
+                        "复核 第 $cycleNo 轮 读#$readInCycle：云端拒绝（code=${outcome.code}），" +
+                            "本 tick 停止追问",
+                    )
+                    null
+                }
+                is FetchOutcome.Failed -> {
+                    // 不计读次：这一 tick 根本没发出去取帧请求
+                    if (outcome.stage == "trigger") {
                         EventLog.debug(
-                            "STATUS",
-                            "复核第 $tries 次：车况无时间戳（time=0，车机未上报）→ 不采信",
+                            "VERIFY",
+                            "第 $cycleNo 轮空档 tick：换号未到地板（${outcome.stage}），本 tick 不取帧",
                         )
                     } else {
                         EventLog.debug(
                             "STATUS",
-                            "复核第 $tries 次：age=${age}s，time=${frame.timeSec}，powerGear=${frame.powerGear}" +
-                                "，doorLock=${frame.doorLockFL}，vehicleState=${frame.vehicleState}",
+                            "复核 第 $cycleNo 轮 读#${readInCycle + 1}：取帧失败（${outcome.stage}）",
                         )
+                        readInCycle++
                     }
-                    if (frame.powerGear == 3 && age <= BridgeContract.FRAME_MAX_AGE_POWER_SEC) {
-                        val elapsed = System.currentTimeMillis() - startTs
-                        EventLog.info("VERIFY_OK", "复核通过：车辆已上电（下发后 ${elapsed} ms）")
+                    null
+                }
+            }
+            if (frame != null) {
+                if (frame.timeSec <= 0L) {
+                    // `time=0` 的空壳帧单独打一行（`docs/81` §5）：旧写法会把字段 0 打出来，
+                    // 读起来像「未上电」，实际只是车机还没上报。
+                    EventLog.debug(
+                        "STATUS",
+                        "复核 第 $cycleNo 轮 读#$readInCycle：车况无时间戳（time=0，车机未上报）→ 不采信",
+                    )
+                } else {
+                    val age = System.currentTimeMillis() / 1000 - frame.timeSec
+                    EventLog.debug(
+                        "STATUS",
+                        "复核 第 $cycleNo 轮 读#$readInCycle：age=${age}s，time=${frame.timeSec}" +
+                            "，powerGear=${frame.powerGear}，doorLock=${frame.doorLockFL}" +
+                            "，vehicleState=${frame.vehicleState}",
+                    )
+                    val fresh = age <= BridgeContract.FRAME_MAX_AGE_POWER_SEC
+                    if (frame.powerGear == 3 && fresh) {
+                        EventLog.info(
+                            "VERIFY_OK",
+                            "复核通过：车辆已上电（下发后 ${System.currentTimeMillis() - startTs} ms，" +
+                                "第 $cycleNo 轮第 $readInCycle 次读）",
+                        )
                         return true
                     }
-                } else {
-                    EventLog.debug("STATUS", "复核：取帧失败（rtRequest 无返回）")
+                    // 拿到新鲜帧 ⇒ 本轮结束，下一 tick 换号 + 再催一发。
+                    // 旧帧（age>30 s）**不能**结束本轮：冻结快照会让轮退化成 1~2 s 一轮。
+                    if (fresh) {
+                        cycleStartAt = 0L
+                        EventLog.debug(
+                            "VERIFY",
+                            "第 $cycleNo 轮结束：已拿到新鲜帧（age=${age}s，powerGear=${frame.powerGear}）" +
+                                "→ 下一轮换号 + 唤醒",
+                        )
+                    }
                 }
-            } catch (_: Throwable) {
-                // 单次查询失败：计入本轮，继续按节奏查（查询非下发，不重试语义不冲突）
             }
-            val remain = BridgeContract.DEF_VERIFY_TIMEOUT_MS_M2 -
+
+            // ③ 轮内节拍 = RT_POLL_GAP_MS（1 s）= `vehicleRealTimeResult` 的服务端节流下限，
+            //    再快也只是把缓存回放一遍。
+            val left = BridgeContract.DEF_VERIFY_TIMEOUT_MS_M2 -
                 (System.currentTimeMillis() - startTs)
-            if (remain <= 800L) break
+            if (left <= MIN_VERIFY_BUDGET_MS) break
             try {
-                Thread.sleep(minOf(1500L, remain))
+                Thread.sleep(
+                    minOf(BridgeContract.RT_POLL_GAP_MS, (left - 600L).coerceAtLeast(0L))
+                        .coerceAtLeast(200L),
+                )
             } catch (_: InterruptedException) {
                 break
             }
@@ -322,7 +426,7 @@ object CommandSender {
         val elapsed = System.currentTimeMillis() - startTs
         EventLog.warn(
             "VERIFY_PENDING",
-            "指令已受理但未确认上电（${elapsed} ms 内）；不算成功、不会自动重试",
+            "指令已受理但未确认上电（${elapsed} ms 内，共 $cycleNo 轮）；不算成功、不会自动重试",
         )
         return false
     }
