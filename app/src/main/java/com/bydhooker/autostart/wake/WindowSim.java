@@ -120,9 +120,14 @@ public final class WindowSim {
         long maxCycleMs = 0L;
         int readsThisCycle = 0;
 
+        // 先把设置页的最新值灌进本进程的 ConfigStore，否则模拟器会用绑定瞬间的旧配置
+        // （模块 App 进程没有注册 remote prefs 变更监听，见 XposedServiceGate.refreshConfigStore）
+        com.bydhooker.autostart.data.XposedServiceGate.INSTANCE.refreshConfigStore();
+
         log("SIM_START", "模拟开窗 " + durationMs + "ms｜规则：一轮 = 换号 + 唤醒 → 只读不催 → "
                 + "有效帧或 " + BridgeContract.POLL_CYCLE_MAX_MS + "ms｜轮间地板 "
-                + BridgeContract.POLL_CYCLE_MIN_MS + "ms｜读间隔 " + TICK_INTERVAL_MS + "ms"
+                + com.bydhooker.autostart.bridge.ConfigStore.INSTANCE.getPollCycleMinMs() + "ms"
+                + "（设置页「轮询间隔」）｜读间隔 " + TICK_INTERVAL_MS + "ms"
                 + "（只读，不发车控）");
 
         while (!sStop && System.currentTimeMillis() < end) {
@@ -132,7 +137,10 @@ public final class WindowSim {
             boolean needNew = cycleStartAt <= 0L ||
                     (tickStart - cycleStartAt >= BridgeContract.POLL_CYCLE_MAX_MS);
             long sinceLastStart = lastStart <= 0L ? Long.MAX_VALUE : tickStart - lastStart;
-            if (needNew && sinceLastStart >= BridgeContract.POLL_CYCLE_MIN_MS) {
+            // 门槛取运行时配置（= 设置页「轮询间隔」滑块 3/4/5 s），与 StatusPoller 同源
+            if (needNew
+                    && sinceLastStart
+                    >= com.bydhooker.autostart.bridge.ConfigStore.INSTANCE.getPollCycleMinMs()) {
                 // 换号在唤醒之前：新号必须绑「唤醒之后」的采样（docs/87）
                 WatchRequest.INSTANCE.resetRtSession();
                 cycleStartAt = tickStart;

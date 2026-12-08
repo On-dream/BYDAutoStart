@@ -430,7 +430,7 @@ object WindowManager {
      *    「复核完成」已上电；
      * ③ `src == "triple"`：本期只做三击电源键（App 解锁/NFC 刷卡时人就在车边）；
      * ④ `lockFl == 1`：左前门锁未锁（2=已锁，rt-result-1 实测；1 由 M2 的 2→1 边沿反推）；
-     * ⑤ 锁值新鲜：`now - lockTs <= dataAgeLimitSec`（G-5「未知/陈旧值不触发」）。
+     * ⑤ 锁值新鲜：`now - lockTs <= FRAME_DOOR_MAX_AGE_SEC`（G-5「未知/陈旧值不触发」）。
      *
      * 展示链失败绝不影响业务：`IslandReporter.report` 内部已全吞异常 + 子线程。
      */
@@ -438,7 +438,7 @@ object WindowManager {
         try {
             if (sent || reason != "超时" || src != "triple") return
             if (lockFl != 1) return
-            val ageLimitMs = ConfigStore.dataAgeLimitSec.toLong() * 1000L
+            val ageLimitMs = BridgeContract.FRAME_DOOR_MAX_AGE_SEC.toLong() * 1000L
             val now = System.currentTimeMillis()
             if (lockTs <= 0L || now - lockTs > ageLimitMs) {
                 EventLog.debug(

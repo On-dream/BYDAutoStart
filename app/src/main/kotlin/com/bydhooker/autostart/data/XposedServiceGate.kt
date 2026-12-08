@@ -93,8 +93,6 @@ object XposedServiceGate {
         val poll = (all[BridgeContract.KEY_POLL_INTERVAL_MS] as? Number)?.toInt()
         SettingsState.pollIntervalSec =
             (poll ?: BridgeContract.DEF_POLL_INTERVAL_MS) / 1000
-        val age = (all[BridgeContract.KEY_DATA_AGE_LIMIT_SEC] as? Number)?.toInt()
-        SettingsState.dataAgeLimitSec = age ?: BridgeContract.DEF_DATA_AGE_LIMIT_SEC
         val present = all[BridgeContract.KEY_CRED_PRESENT] as? Boolean ?: false
         SettingsState.credPresent = present
         // 授权时间：**兼容 String**（remote prefs 里的值会被框架序列化成 String，
@@ -214,6 +212,27 @@ object XposedServiceGate {
         )
     }
 
+    /**
+     * 把 remote prefs 的**最新快照**灌进本进程的 `ConfigStore`。
+     *
+     * 【为什么需要】模块 App 进程里的 `ConfigStore` 只有 `loadInto`（绑定瞬间）与
+     * `BydApp` 启动时各回填一次，**没有注册变更监听**（监听在注入进程侧：
+     * `RemotePrefs.init`）。于是用户在设置页改完值，本进程的 `ConfigStore` 仍是旧值 ——
+     * 典型受害者是 `WindowSim`（跑在模块进程里的只读模拟器），它会拿旧值模拟，
+     * 让人误判"滑块没生效"。
+     *
+     * 注入进程（真正的执行层）不受影响：那边有监听，改完即生效
+     * （2026-12-08 实测 tsmclient 日志 `配置更新：pollIntervalMs`）。
+     */
+    fun refreshConfigStore() {
+        val p = prefs ?: return
+        try {
+            com.bydhooker.autostart.bridge.ConfigStore.syncFromSnapshot(p.all)
+        } catch (_: Throwable) {
+            // 刷新失败只是读到旧值，不影响功能
+        }
+    }
+
     private fun editor(): SharedPreferences.Editor? = try {
         prefs?.edit()
     } catch (_: Throwable) {
@@ -272,11 +291,6 @@ object XposedServiceGate {
         append("mode=").append(SettingsState.mode).append("\n")
         append("windowSeconds=").append(SettingsState.windowSeconds).append("\n")
         append("pollIntervalMs=").append(SettingsState.pollIntervalSec * 1000).append("\n")
-    }
-
-    fun writeDataAgeLimitSec(v: Int) {
-        editor()?.putInt(BridgeContract.KEY_DATA_AGE_LIMIT_SEC, v)?.commit()
-        SettingsState.dataAgeLimitSec = v
     }
 
     /**

@@ -27,6 +27,13 @@ object BridgeContract {
     const val KEY_MODE = "mode"
     const val KEY_WINDOW_SECONDS = "windowSeconds"
     const val KEY_POLL_INTERVAL_MS = "pollIntervalMs"
+
+    /**
+     * @deprecated 「数据龄上限」滑块 2026-12-08（5.1.10）已删除，键不再被读取，
+     *   门值帧龄改用固定常量 [FRAME_DOOR_MAX_AGE_SEC]。常量保留只为注明"这个键退役了"，
+     *   存量 prefs 里残留该键不会报错（`ALL_KEYS` 已不再包含它，listener 直接忽略）。
+     */
+    @Deprecated("数据龄上限已改为固定常量 FRAME_DOOR_MAX_AGE_SEC")
     const val KEY_DATA_AGE_LIMIT_SEC = "dataAgeLimitSec"
     const val KEY_DOOR_OPEN_VALUE = "doorOpenValue"
     const val KEY_CONNECT_TIMEOUT_MS = "connectTimeoutMs"
@@ -215,7 +222,7 @@ object BridgeContract {
     /** 全部桥键（listener 过滤用；任何未知键一律忽略）。 */
     val ALL_KEYS: Set<String> = setOf(
         KEY_ENABLED, KEY_MODE, KEY_WINDOW_SECONDS, KEY_POLL_INTERVAL_MS,
-        KEY_DATA_AGE_LIMIT_SEC, KEY_DOOR_OPEN_VALUE, KEY_CONNECT_TIMEOUT_MS,
+        KEY_DOOR_OPEN_VALUE, KEY_CONNECT_TIMEOUT_MS,
         KEY_READ_TIMEOUT_MS, KEY_VERIFY_DELAY_MS, KEY_VERIFY_RETRY,
         KEY_CRED_WATCH_IMEI, KEY_CRED_SIGN_TOKEN, KEY_CRED_ENCRY_TOKEN,
         KEY_CRED_PASSWORD, KEY_CRED_VIN, KEY_CRED_IDENTIFIER,
@@ -287,7 +294,7 @@ object BridgeContract {
     //
     // | 字段 | 真实变化速度 | 上限 | 超限降级为 |
     // |---|---|---|---|
-    // | `leftFrontDoor` | 人开门的动作，秒级 | `dataAgeLimitSec`（可配 10~60） | null ⇒ G-5「未知不触发」 |
+    // | `leftFrontDoor` | 人开门的动作，秒级 | [FRAME_DOOR_MAX_AGE_SEC]（固定 30 s） | null ⇒ G-5「未知不触发」 |
     // | `doorLockFL` | 车端 1~2 s 回写 | [FRAME_MAX_AGE_LOCK_SEC] | 不更新 `lockTs`（不参与提醒/复核） |
     // | `powerGear` | 慢变量（状态跃迁） | [FRAME_MAX_AGE_POWER_SEC] | null ⇒ 不做 G-6 跳过 |
     // | `speedKmh` | 快变量 | 10 s（上电）/ 不限（下电） | 未知（`BleStatusCache`） |
@@ -410,8 +417,16 @@ object BridgeContract {
      * 那一帧（`time>0`、门=0、锁=2）同样成立 ⇒ 若只看「拿到就开下一轮」，1~2 s 就会换一次号。
      * 而「换号快于车机上传窗口」正是 5.0.26 实测失败的原因（60 s 窗 0 份新鲜帧，`docs/68`）。
      * 有了这个地板，每轮至少 3.0 s，一轮最多一次换号 + 一次唤醒。
+     *
+     * ★ **2026-12-08（5.1.10）起本常量只是下限与默认值** —— 运行时值由设置页
+     * 「轮询间隔」滑块驱动（3 / 4 / 5 s），读 [ConfigStore.pollCycleMinMs]。
+     * 本值同时充当 clamp 的下界：存量 prefs 里可能还是旧的 1000（1 s），
+     * 若直接采信会退回「每 1 s 换一次号」的 5.0.26 画像。
      */
     const val POLL_CYCLE_MIN_MS = 3_000L
+
+    /** 「轮询间隔」滑块的上限（ms）：每轮最长 5 s。见 [POLL_CYCLE_MIN_MS]。 */
+    const val POLL_CYCLE_MIN_MAX_MS = 5_000L
 
     /**
      * **手动「获取车况」的总预算**（2026-12-08，5.1.3）。
@@ -579,8 +594,39 @@ object BridgeContract {
 
     // ---- 默认配置值 ----
     const val DEF_WINDOW_SECONDS = 60
-    const val DEF_POLL_INTERVAL_MS = 1000
-    const val DEF_DATA_AGE_LIMIT_SEC = 30
+
+    /**
+     * 「轮询间隔」滑块的默认值（ms）。**语义已改（2026-12-08，5.1.10）**：
+     *
+     * 以前它 = tick 间隔（1 s），决定「多久读一次车况」；
+     * 现在它 = **两轮之间的最小间隔**，直接驱动 [POLL_CYCLE_MIN_MS]（滑块 3 / 4 / 5 s）。
+     *
+     * 【为什么改】周期制（5.1.6）之后 tick 固定 1 s（轮内读节拍 = [RT_POLL_GAP_MS]），
+     * 「多久催一发」是被 [POLL_CYCLE_MIN_MS] 卡住的 —— 滑块却仍去改 tick，
+     * 于是它的唯一效果是「把 MIN 量化到不同的 tick 网格」（1 s → 3 s 一轮、2 s → 4 s 一轮），
+     * 用户完全预期不了。改成直连之后，滑块值 = 实际轮间隔。
+     *
+     * 键名 `pollIntervalMs` **保持不变**（存量 prefs / config.txt / ExecConfig 都在用），
+     * 只改语义与取值范围。
+     */
+    const val DEF_POLL_INTERVAL_MS = 3000
+
+    /**
+     * 门值的最大可采信帧龄（秒）—— **固定常量**（2026-12-08，5.1.10）。
+     *
+     * 原来这是设置页的「数据龄上限」滑块（10~60 s）。滑块已删除（用户要求），
+     * 取值保持滑块曾用的默认 30 s，行为不变。消费点两处：
+     * `StatusPoller.onFrame`（门值超龄 ⇒ 不参与 Gate）与 `WindowManager`（锁值新鲜度）。
+     *
+     * 【为什么不跟着「门值有效期」再配】实测门只开十几秒（`docs/86`），
+     * 30 s 已经比车端快照间隔（3~4 s）宽一个量级；再放宽只会把「门其实早就关了」
+     * 的旧帧当现状用（G-5 的本意正好相反）。
+     */
+    const val FRAME_DOOR_MAX_AGE_SEC = 30
+
+    /** @deprecated 2026-12-08（5.1.10）「数据龄上限」滑块删除，改用 [FRAME_DOOR_MAX_AGE_SEC]。 */
+    @Deprecated("改用 FRAME_DOOR_MAX_AGE_SEC")
+    const val DEF_DATA_AGE_LIMIT_SEC = FRAME_DOOR_MAX_AGE_SEC
     const val DEF_DOOR_OPEN_VALUE = 1
     const val DEF_CONNECT_TIMEOUT_MS = 5000
     const val DEF_READ_TIMEOUT_MS = 8000

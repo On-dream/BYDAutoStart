@@ -25,7 +25,7 @@ import java.util.concurrent.ScheduledFuture
  *    · [FetchOutcome.Frame] —— 进来判定。
  * 3. **帧龄按字段判**（2026-12-05 取帧/用帧分离，取代 G-3 的「整帧丢弃」）：
  *    · `timeSec<=0` 或 age>1 天 → 时间戳不可信，整帧丢弃、staleStreak++；
- *    · 门值超 `dataAgeLimitSec` → 默认降级 null（G-5 未知不触发），但**只对
+ *    · 门值超 `FRAME_DOOR_MAX_AGE_SEC`（固定 30 s）→ 默认降级 null（G-5 未知不触发），但**只对
  *      「首帧即开」生效**；出现 `0→1` 沿时按边沿采信（[BridgeContract.DOOR_EDGE_ON_STALE]）；
  *    · 门锁超 30 s → 不更新 lockTs；`powerGear` 超 30 s → 降级 null（不做 G-6 跳过）。
  * 4. 新鲜帧 → Gate.evaluate → HIT/SKIP（GATE_HIT 带 initial/edge 分类）
@@ -135,14 +135,21 @@ object StatusPoller {
             EventLog.error("POLL", "StatusSource 未注入（WatchRequest 未就绪）")
             return
         }
-        val interval = ConfigStore.pollIntervalMs.toLong().coerceAtLeast(500)
+        // tick = 轮内读节拍，**固定 1 s**（2026-12-08 5.1.10）。
+        //
+        // 以前这里读 `ConfigStore.pollIntervalMs`（当时语义 = tick）。现在那个值改指
+        // 「两轮最小间隔」（滑块 3/4/5 s），若继续拿它当 tick，轮内就只剩 1 次读 ——
+        // 而车端「唤醒 → 新帧」实测要 2 000 ms（`docs/90` §8），等于每轮必然撞 10 s 上限。
+        // 1 s 同时是 `vehicleRealTimeResult` 的服务端节流下限（[BridgeContract.RT_POLL_GAP_MS]）。
+        val interval = BridgeContract.RT_POLL_GAP_MS
         cycleStartAt = 0L
         lastCycleStartAt = 0L
         cycleNo = 0
         future = NetExecutor.scheduleWithDelay({ tick() }, 0, interval)
         EventLog.debug(
             "POLL",
-            "轮询启动：interval=${interval}ms（周期制：每轮换号+唤醒一次，"
+            "轮询启动：tick=${interval}ms，每轮间隔=${ConfigStore.pollCycleMinMs}ms"
+                + "（周期制：每轮换号+唤醒一次，"
                 + "满 ${BridgeContract.POLL_CYCLE_MAX_MS / 1000}s 或拿到有效车况即开下一轮）",
         )
     }
@@ -210,11 +217,12 @@ object StatusPoller {
             // 回放唤醒前的快照 —— 17:02 与 19:50 两次 33~34 s 盲区都是这个成因
             // （`docs/81` / `docs/87`）。
             //
-            // ⚠️ 【两轮之间有 3 s 地板】= 既有换号地板 `RT_TRIGGER_MIN_GAP_MS`。
+            // ⚠️ 【两轮之间有最小间隔】= 设置页「轮询间隔」滑块（3/4/5 s），运行时值
+            // 走 `ConfigStore.pollCycleMinMs`（clamp 到 3~5 s）。
             // 没有它会出事：云端回放冻结快照时那一帧**也算**「有效车况」（`time>0`、
             // 门=0、锁=2 全部非 null）⇒ 1~2 s 就结束一轮 ⇒ 换号/唤醒打成风暴，
             // 而「换号快于车机上传窗口」正是 5.0.26 失败的成因（`docs/68`）。
-            // 真要更密可调小 [BridgeContract.POLL_CYCLE_MIN_MS]，但换号仍会被换号地板挡住。
+            // 下限 3 s 同时保证「轮间隔 > 换号地板(2.5 s) + 唤醒耗时」。
             //
             // 停止条件只剩两条：① 已命中并下发（马上要上电了）② 夜间未开「夜间可用」。
             if (!WindowManager.alreadySent && !BleConfig.nightBlocked()) {
@@ -222,7 +230,7 @@ object StatusPoller {
                     (now - cycleStartAt >= BridgeContract.POLL_CYCLE_MAX_MS)
                 val sinceLastStart =
                     if (lastCycleStartAt <= 0L) Long.MAX_VALUE else now - lastCycleStartAt
-                if (needNewCycle && sinceLastStart >= BridgeContract.POLL_CYCLE_MIN_MS) {
+                if (needNewCycle && sinceLastStart >= ConfigStore.pollCycleMinMs) {
                     // 换号放在唤醒之前：新号必须绑「唤醒之后」的采样（docs/87 的教训）
                     src.reset()
                     cycleStartAt = now
@@ -312,7 +320,8 @@ object StatusPoller {
             "${frame.leftFrontDoor}/${frame.doorLockFL}/${frame.powerGear}/" +
                 "${frame.vehicleState}/${frame.speedKmh}",
         )
-        val doorLimit = ConfigStore.dataAgeLimitSec.toLong()
+        // 2026-12-08（5.1.10）：「数据龄上限」滑块删除，门值帧龄改为固定常量（取值仍 30 s）
+        val doorLimit = BridgeContract.FRAME_DOOR_MAX_AGE_SEC.toLong()
         val doorFresh = age <= doorLimit
         val lockFresh = age <= BridgeContract.FRAME_MAX_AGE_LOCK_SEC
         val powerFresh = age <= BridgeContract.FRAME_MAX_AGE_POWER_SEC

@@ -237,6 +237,7 @@ object CommandSender {
      * ```
      * 一轮 = 换新号（resetRtSession） + 打一发唤醒（force）
      *      → 每 1 s 只读不催 → 拿到「新鲜帧」或满 POLL_CYCLE_MAX_MS(10 s) ⇒ 本轮结束
+     *      （两轮间隔 = 设置页「轮询间隔」滑块，3/4/5 s，运行时读 `ConfigStore.pollCycleMinMs`）
      * ```
      *
      * 总上限 [BridgeContract.DEF_VERIFY_TIMEOUT_MS_M2]（**60 s**），
@@ -299,7 +300,7 @@ object CommandSender {
                 now - cycleStartAt >= BridgeContract.POLL_CYCLE_MAX_MS
             val sinceLastStart =
                 if (lastCycleStartAt <= 0L) Long.MAX_VALUE else now - lastCycleStartAt
-            if (cycleOver && sinceLastStart >= BridgeContract.POLL_CYCLE_MIN_MS) {
+            if (cycleOver && sinceLastStart >= ConfigStore.pollCycleMinMs) {
                 // 命令已经改变了车辆状态，旧号绑的是命令前的采样 —— 必须换新号（`docs/81`）
                 WatchRequest.resetRtSession()
                 cycleStartAt = now

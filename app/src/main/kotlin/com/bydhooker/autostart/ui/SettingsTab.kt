@@ -109,47 +109,31 @@ private fun ParamsCard() {
         SliderRow(
             label = "轮询间隔",
             valueSec = SettingsState.pollIntervalSec,
-            // 2026-11-10 用户拍板：上限 10 s → **3 s**。
-            // 理由（用户原话仅「滑块最长只能是 3s」，此处补充工程含义）：
-            // 窗口最长 120 s（2026-11-22 由 180 s 下调），间隔 3 s 时最坏 40 次请求
-            // （原 10 s 为 12 次），但比 1 s（120 次）仍低得多 → 在「发现更快」与
-            // 「限流风险」之间取中间值。
-            // watch 通道的限流阈值项目内**【不知道】**（`01` §14 待确认），
-            // 故本值取用户拍板的保守侧，不擅自放宽。
-            range = 1..3,
+            // ★ 2026-12-08（5.1.10 用户要求）：**语义改为「两轮之间隔多久」**，文案不变。
+            //
+            // 取值范围 1..3 → **3..5**（3 个点：3 s / 4 s / 5 s）。
+            // 旧语义是 tick（多久读一次车况）；周期制之后 tick 固定 1 s，真正决定节奏的是
+            // `POLL_CYCLE_MIN_MS`。现在这个滑块直接驱动它（`ConfigStore.pollCycleMinMs`），
+            // 所以滑块值 = 实际每轮间隔，不再经由"tick 网格"间接影响。
+            //
+            // 下限 3 s 不是随便定的：换号地板 2.5 s + 唤醒 HTTP 约 0.5 s，
+            // 小于 3 s 会被地板挡回，那一轮「打过唤醒却一帧没取」（docs/90 §1.2）。
+            range = 3..5,
             gray = "越短发现开门越快",
             enabled = editable,
-            // 2026-11-21 用户要求「轮询间隔的 slider 改为带点的样式」。
-            //
-            // 用 miuix 0.9.5-beta02 官方的 `showKeyPoints`（不是自绘刻度）：
-            // 反编译 `SliderKt` 实证点位由 `stepsToTickFractions(steps)` 自动生成，
-            // `steps = (3-1)-1 = 1` ⇒ 生成 3 个刻度点（1s / 2s / 3s）落在正确位置；
-            // 点半径 / 点色由 `SliderDefaults.KeyPointRadius` 与 `SliderColors` 决定，
-            // 全部走官方默认值，不自造尺寸。其余两条滑块保持无点（取值范围大，点会挤成一排）。
+            // 用 miuix 官方 `showKeyPoints`：`steps = (5-3)/1 - 1 = 1` ⇒ 3 个刻度点
+            // （3 s / 4 s / 5 s）落在正确位置。
             showKeyPoints = true,
             onChange = { SettingsState.pollIntervalSec = it },
             onCommit = { XposedServiceGate.writePollIntervalSec(it) },
             readLatest = { SettingsState.pollIntervalSec },
         )
-        CardDivider()
-        SliderRow(
-            label = "数据龄上限",
-            valueSec = SettingsState.dataAgeLimitSec,
-            range = 10..60,
-            gray = "车况数据超过此秒数视为陈旧，本帧不参与判定",
-            enabled = editable,
-            // 2026-11-22 用户要求：步长 10 秒（10..60 ⇒ 6 档）+ 带点样式。
-            // 6 个点位（10/20/30/40/50/60）间距宽松，不会挤成一排。
-            step = 10,
-            showKeyPoints = true,
-            onChange = { SettingsState.dataAgeLimitSec = it },
-            onCommit = { XposedServiceGate.writeDataAgeLimitSec(it) },
-            readLatest = { SettingsState.dataAgeLimitSec },
-        )
+        // 2026-12-08（5.1.10 用户要求）：「数据龄上限」滑块**整条删除**。
+        // 门值帧龄改为固定常量 `BridgeContract.FRAME_DOOR_MAX_AGE_SEC`（取值仍是 30 s，行为不变）。
         // NFC 触发卡（**2026-11-11 23:2x 用户要求**）：从「独立卡片 + 单选列表」改为
         // **本卡内的一行下拉**（`OverlaySpinnerPreference`），不要区块标题 —— 与其它设置行统一。
         // 分隔线在本函数内部随行一起出（未就绪时**连分隔线都不画**，否则卡底会多一条悬空横线）。
-        // 放在最后一个滑块之后：三条滑块是「窗口怎么跑」，这一行是「哪张卡触发」，同属 NFC 配置。
+        // 放在最后一个滑块之后：两条滑块是「窗口怎么跑」，这一行是「哪张卡触发」，同属 NFC 配置。
         NfcCardSpinnerRow()
     }
 }

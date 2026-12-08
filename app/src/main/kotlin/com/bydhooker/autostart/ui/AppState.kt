@@ -21,11 +21,12 @@ object SettingsState {
     var bridgeAvailable: Boolean by mutableStateOf(false)
 
     // ---- 配置（`15` §6.2 键；轮询间隔 UI 用秒、持久化 ms）----
+    // 2026-12-08（5.1.10）：「数据龄上限」滑块删除，状态字段一并移除。
     var enabled: Boolean by mutableStateOf(true)
     var mode: String by mutableStateOf("M1")            // 内部值 M1/M2；上屏去代号（§12.6）
     var windowSeconds: Int by mutableStateOf(BridgeContract.DEF_WINDOW_SECONDS)
+    /** 「轮询间隔」= **两轮之间隔多久**（秒，3/4/5）。2026-12-08 起直连 POLL_CYCLE_MIN_MS。 */
     var pollIntervalSec: Int by mutableStateOf(BridgeContract.DEF_POLL_INTERVAL_MS / 1000)
-    var dataAgeLimitSec: Int by mutableStateOf(BridgeContract.DEF_DATA_AGE_LIMIT_SEC)
 
     // ---- NFC 方案（`docs/30` §3：与 APP 方案各带独立开关 + 独立模式）----
     /** NFC 方案开关。**独立于 [enabled]**（后者是 APP 方案开关，14:2x 拍板后不再是总开关）。 */

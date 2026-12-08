@@ -186,10 +186,30 @@ object ConfigStore {
 
     @Volatile var windowSeconds: Int = BridgeContract.DEF_WINDOW_SECONDS
         private set
+
+    /**
+     * 原「轮询间隔」滑块（ms）。**2026-12-08（5.1.10）起语义 = 两轮之间的最小间隔**，
+     * 不再是 tick 间隔（tick 固定 [BridgeContract.RT_POLL_GAP_MS]）。
+     *
+     * 消费一律走 [pollCycleMinMs]（带 clamp），不要直接读它 ——
+     * 存量 prefs 里可能还是旧语义的 `1000`。
+     */
     @Volatile var pollIntervalMs: Int = BridgeContract.DEF_POLL_INTERVAL_MS
         private set
-    @Volatile var dataAgeLimitSec: Int = BridgeContract.DEF_DATA_AGE_LIMIT_SEC
-        private set
+
+    /**
+     * 周期制「两轮最小间隔」的**运行时值**（ms），已 clamp 到滑块支持的 3~5 s。
+     *
+     * 消费点：`StatusPoller.tick()` 与 `CommandSender.verifyInternal()` 的
+     * `sinceLastStart >= …` 门槛。
+     */
+    val pollCycleMinMs: Long
+        get() = pollIntervalMs
+            .coerceIn(
+                BridgeContract.POLL_CYCLE_MIN_MS.toInt(),
+                BridgeContract.POLL_CYCLE_MIN_MAX_MS.toInt(),
+            )
+            .toLong()
     @Volatile var doorOpenValue: Int = BridgeContract.DEF_DOOR_OPEN_VALUE
         private set
     @Volatile var connectTimeoutMs: Int = BridgeContract.DEF_CONNECT_TIMEOUT_MS
@@ -224,7 +244,6 @@ object ConfigStore {
         (all[BridgeContract.KEY_MODE] as? String)?.let { if (it.isNotEmpty()) mode = it }
         (all[BridgeContract.KEY_WINDOW_SECONDS] as? Number)?.let { windowSeconds = it.toInt() }
         (all[BridgeContract.KEY_POLL_INTERVAL_MS] as? Number)?.let { pollIntervalMs = it.toInt() }
-        (all[BridgeContract.KEY_DATA_AGE_LIMIT_SEC] as? Number)?.let { dataAgeLimitSec = it.toInt() }
         (all[BridgeContract.KEY_DOOR_OPEN_VALUE] as? Number)?.let { doorOpenValue = it.toInt() }
         (all[BridgeContract.KEY_CONNECT_TIMEOUT_MS] as? Number)?.let { connectTimeoutMs = it.toInt() }
         (all[BridgeContract.KEY_READ_TIMEOUT_MS] as? Number)?.let { readTimeoutMs = it.toInt() }
@@ -262,8 +281,6 @@ object ConfigStore {
                 asInt(raw) ?: BridgeContract.DEF_WINDOW_SECONDS
             BridgeContract.KEY_POLL_INTERVAL_MS -> pollIntervalMs =
                 asInt(raw) ?: BridgeContract.DEF_POLL_INTERVAL_MS
-            BridgeContract.KEY_DATA_AGE_LIMIT_SEC -> dataAgeLimitSec =
-                asInt(raw) ?: BridgeContract.DEF_DATA_AGE_LIMIT_SEC
             BridgeContract.KEY_DOOR_OPEN_VALUE -> doorOpenValue =
                 asInt(raw) ?: BridgeContract.DEF_DOOR_OPEN_VALUE
             BridgeContract.KEY_CONNECT_TIMEOUT_MS -> connectTimeoutMs =

@@ -1,5 +1,6 @@
 package com.bydhooker.autostart.core
 
+import com.bydhooker.autostart.bridge.BridgeContract
 import com.bydhooker.autostart.bridge.ConfigStore
 import com.bydhooker.autostart.model.FetchOutcome
 import com.bydhooker.autostart.model.UnlockEvent
@@ -96,7 +97,9 @@ object NfcM2Runner {
                 Thread(r, "BYDHK-NFC-M2").apply { isDaemon = true }
             }
             exec = ex
-            val interval = ConfigStore.pollIntervalMs.toLong().coerceAtLeast(500L)
+            // tick 固定 1 s（2026-12-08 5.1.10）：`pollIntervalMs` 已改指「周期制的两轮间隔」
+            // （3~5 s），拿它当 tick 会让 15 s 窗口只剩 3~5 次判定。
+            val interval = BridgeContract.RT_POLL_GAP_MS
             ex.scheduleWithFixedDelay({ tick(ex) }, 0L, interval, TimeUnit.MILLISECONDS)
         } catch (t: Throwable) {
             EventLog.error("NFC_M2_ERR", "调度失败：" + t.javaClass.simpleName)
