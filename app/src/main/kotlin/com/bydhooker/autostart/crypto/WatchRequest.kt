@@ -775,9 +775,11 @@ object WatchRequest {
             // 5.0.26 把这两种也当废帧换号，实测现号寿命被压到 3~4.5 s，60 s 开窗 0 份新鲜帧
             // （docs/80）。docs/78 实验之所以拿到 5 份，正是靠"还采到时按住串号不动"。
             if (o is FetchOutcome.Frame) {
-                val age = System.currentTimeMillis() / 1000 - o.frame.timeSec
-                val sampled = o.frame.timeSec > 0L && age <= BridgeContract.FRAME_MAX_AGE_POWER_SEC
-                if (sampled) {
+                // 判据统一走 isFreshFrame（time>0 且 age≤30s）。
+                // ⚠️ 注意与 `pollUntilValid` 的口径**不同**：那边只要求「有 time 戳」即可
+                // （手动查询放宽，2026-12-08 用户口径），这里的 sampled 决定要不要**换号**，
+                // 必须严格按「新鲜」判，否则会把超龄旧帧当成采样完成而提前换号（docs/80 5.0.26 事故）。
+                if (isFreshFrame(o.frame)) {
                     rtNeedNewSerial = true
                     rtNewSerialReason = "sampled"
                 }
@@ -870,6 +872,78 @@ object WatchRequest {
             }
         }
         return last
+    }
+
+    /**
+     * 「这份帧算不算新鲜」—— 与 [pollOnce] 里 `sampled` 完全同一判据，抽出来避免两处漂移。
+     *
+     * 口径：`time>0`（空壳不算）且 `age ≤ FRAME_MAX_AGE_POWER_SEC`（30 s）。
+     */
+    private fun isFreshFrame(f: StatusFrame): Boolean {
+        if (f.timeSec <= 0L) return false
+        val age = System.currentTimeMillis() / 1000 - f.timeSec
+        return age <= BridgeContract.FRAME_MAX_AGE_POWER_SEC
+    }
+
+    /**
+     * **一直取到一份「有效帧」为止**（2026-12-08，5.1.3；首页「获取车况」专用）。
+     *
+     * 【为什么需要它】[pollStatus] 在 `NoData`（云端受理、车机还没推上来）时**立即交回**，
+     * 它的 `maxTries` 只在 `Failed` 上生效 —— 所以首页点一次「获取车况」实际只读了**一次**：
+     * 车机 3~10 s 的上传窗口根本没等到，用户看到的是「暂无数据」或一份几十分钟前的旧快照
+     * （12-08 实车：6 发唤醒的 `respondData` 一字不差，直到 serial 用满 30 s 换号才拿到新帧）。
+     * 手动点击的语义应该是**「我要一份车况」**，不是「问一次云端」。
+     *
+     * 【口径：有效帧，不强求新鲜】`Frame && timeSec > 0` 即返回。
+     *   · **`time=0` 空壳不算** —— 那是车机正在采数/上传的半成品，没有任何字段可信，必须继续等；
+     *   · **`time>0` 的旧帧照收** —— 2026-12-08 用户口径「不强求新鲜帧，有效帧即可」；
+     *     `powerGear` / 门锁这类慢变量在旧帧上照样可信，帧龄由卡片「数据年龄」行如实展示。
+     *   比新鲜帧宽松 ⇒ 用户等待显著更短。
+     *
+     * 【怎么等到】循环读**同一个**串号（空壳不换号，靠连读等车机推上来，与 [pollOnce]
+     * 同一个理由）；串号用满 [BridgeContract.RT_SERIAL_TTL_MS] 由 [ensureSerial] 自己换新号。
+     *
+     * 【为什么开头必须 [resetRtSession]】手动点击要的是**新触发** —— 复用 30 s 内的旧号
+     * 只会把旧采样回放一遍（旧号绑的是那一次采样，问多少遍都一样）。
+     *
+     * 【预算】到点交回最后一轮结论，由调用方给文案。**必须有上限**：
+     * 车机彻底不上报时若无限等，按钮会永远灰着，用户再也没法操作。
+     *
+     * 只用于**模块 App 自己的只读查询**（本进程有凭据与白盒）。判定链路仍走
+     * [pollStatus] / [fetchFreshStatus]，那边的取舍见各自注释。
+     */
+    fun pollUntilValid(
+        cred: Credential?,
+        budgetMs: Long = BridgeContract.STATUS_QUERY_BUDGET_MS,
+        gapMs: Long = BridgeContract.RT_POLL_GAP_MS,
+    ): FetchOutcome {
+        if (cred == null) return FetchOutcome.Failed("noCred")
+        resetRtSession()
+        val t0 = System.currentTimeMillis()
+        var last: FetchOutcome = FetchOutcome.NoData("", "", 0L)
+        while (true) {
+            val left = budgetMs - (System.currentTimeMillis() - t0)
+            if (left <= 700L) return last
+            val o = pollOnce(cred, left, false)
+            last = o
+            when (o) {
+                // 有效帧：有服务端时间戳就行，**不限新旧**（空壳 time=0 继续等）
+                is FetchOutcome.Frame -> if (o.frame.timeSec > 0L) return o
+                // 云端明确拒绝（224 网络繁忙 / 2）：继续追问只会更糟，立即交回
+                is FetchOutcome.Rejected -> return o
+                is FetchOutcome.NoData -> Unit
+                // 网络 / HTTP / 解密真故障：还有预算就再来一轮。
+                // 触发本身受 RT_TRIGGER_MIN_GAP_MS 地板约束，不会打成请求风暴。
+                is FetchOutcome.Failed -> if (o.stage == "noCred") return o
+            }
+            val remain = budgetMs - (System.currentTimeMillis() - t0)
+            if (remain <= 900L) return last
+            try {
+                Thread.sleep(minOf(gapMs, remain - 600L).coerceAtLeast(200L))
+            } catch (_: InterruptedException) {
+                return last
+            }
+        }
     }
 
     /**

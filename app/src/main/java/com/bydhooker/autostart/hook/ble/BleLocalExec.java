@@ -331,10 +331,20 @@ public final class BleLocalExec {
                     // 关：同样要重算，把那一条 filter 摘掉（否则继续替我们收 BYD 帧，白唤醒）。
                     BleScanPolicyHook.requestRescan();
                 }
-                if (BridgeContract.KEY_BLE_AUTO_LOCK.equals(key)
-                        || BridgeContract.KEY_BLE_AUTO_LOCK_POWER_OFF.equals(key)) {
-                    // 关掉落锁：取消已经排上的 18 s 计时；打开：等下一次解锁才重新建会话
-                    BleAutoLock.reset();
+                if (BridgeContract.KEY_BLE_AUTO_LOCK.equals(key)) {
+                    // 关掉落锁：取消已经排上的 18 s 计时，并把会话一起结束（否则关掉后还会落一次）。
+                    // 打开：不动任何状态 —— 关着的时候命中不会建会话（`onUnlocked` 先看 enabled），
+                    // 而"打开"这一刻可能正处在解锁后的抑制窗口里，清掉会话等于把这一趟的落锁能力扔掉。
+                    if (!ConfigStore.INSTANCE.getBleAutoLock()) {
+                        BleAutoLock.reset();
+                    }
+                } else if (BridgeContract.KEY_BLE_AUTO_LOCK_POWER_OFF.equals(key)) {
+                    // ⚠️ 2026-12-08（docs/83）：这个键只决定"落锁时要不要跟着下发 CLOSEAIR"，
+                    // 与"该不该落锁"毫无关系，**绝不能动落锁会话**。
+                    // 12-08 实车两次不落锁，就是因为 App 改了它重新发布配置 ⇒ 旧代码调
+                    // `BleAutoLock.reset()` ⇒ 会话清零 ⇒ `fire()` 静默 return ⇒ 车通电过夜。
+                    EventLog.INSTANCE.debug("BLE_CFG",
+                            "落锁下电开关变更（仅影响是否下发 CLOSEAIR，不动落锁会话）");
                 }
                 if (BridgeContract.KEY_BLE_BOOST.equals(key)) {
                     // 3.5.1：扫描参数由 **模块 App 侧用 root 直写**（`BleScanTune`），

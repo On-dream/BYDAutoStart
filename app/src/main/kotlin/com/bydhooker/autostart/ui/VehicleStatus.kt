@@ -212,42 +212,49 @@ private fun runVehicleStatusQuery() {
                 SettingsState.diagMessage = "凭据未就绪，请重新授权"
                 return@Thread
             }
-            // 2026-12-05：改走 pollStatus（一次触发 + 同 serial 轮询），并先清会话 ——
-            // 手动点击必须是**新触发**，不能让用户拿到 10 s 内的旧号；同时拿得到"为什么没有"。
-            // 15:0x：响应体落盘（StatusDump）已按用户要求去掉，这里不再 arm/disarm。
-            com.bydhooker.autostart.crypto.WatchRequest.resetRtSession()
-            val outcome = com.bydhooker.autostart.crypto.WatchRequest.pollStatus(
-                cred, maxTries = 3, retryGapMs = 1_200L, force = true,
-            )
+            // 2026-12-08（5.1.3，用户要求）：点一次「获取车况」= **换新号 + 连读到拿到新鲜帧为止**，
+            // 期间按钮保持「获取中…」置灰（`querying` 判据见 VehicleStatusButton）。
+            //
+            // 旧实现是 `resetRtSession()` + `pollStatus(maxTries=3)`：而 pollStatus 在
+            // `NoData`（云端受理、车机还没推上来）时**立即交回**，maxTries 只在 Failed 上生效
+            // ⇒ 实际只读了一次，车机 3~10 s 的上传窗口完全没等，用户看到的是「暂无数据」
+            // 或一份几十分钟前的旧快照。
+            //
+            // pollUntilValid 内部已 `resetRtSession()`（保证是新触发），此处不再重复调用。
+            val outcome = com.bydhooker.autostart.crypto.WatchRequest.pollUntilValid(cred)
             val f = (outcome as? com.bydhooker.autostart.model.FetchOutcome.Frame)?.frame
             if (f == null) {
                 // 2026-12-05：区分「云端暂无数据」与「真失败」—— 旧版一律说"网络或服务端失败"，
                 // 而 12-03 之后 `code=29 暂无车况数据` 是常态（车机还没推上来），不是故障。
+                val budgetSec =
+                    com.bydhooker.autostart.bridge.BridgeContract.STATUS_QUERY_BUDGET_MS / 1000
                 SettingsState.diagMessage = when (outcome) {
                     is com.bydhooker.autostart.model.FetchOutcome.NoData ->
-                        "暂无车况数据（车机还没推上来），稍后再试"
+                        "查询失败：${budgetSec} 秒内云端一直没有车况数据（车机未上报），稍后再试"
                     is com.bydhooker.autostart.model.FetchOutcome.Rejected ->
                         "云端拒绝了请求（code=${outcome.code}），稍后再试"
                     is com.bydhooker.autostart.model.FetchOutcome.Failed ->
                         "查询失败（${outcome.stage}）"
                     else -> "查询失败（网络或服务端）"
                 }
+            } else if (f.timeSec <= 0L) {
+                // 超时最后一轮只拿到 `time=0` 的空壳（车机正在采数/上传的半成品）：
+                // 任何字段都不可信，**照实说没拿到**，不要把这些值当车况展示。
+                SettingsState.diagMessage = "查询失败：只拿到无时间戳的空帧，车机未上报数据，稍后再试"
             } else {
-                // ⚠️ 服务端**可能返回 time=0**（2026-11-12 23:0x 真机：点「获取车况」显示
-                // 「数据年龄 1794495801 秒」= 当前 epoch 秒）。此时 age 没有意义，
-                // 直接算出来会显示成十几亿秒，把「数据未知」伪装成「数据极旧」。
-                val age = if (f.timeSec > 0) {
-                    System.currentTimeMillis() / 1000 - f.timeSec
-                } else {
-                    -1L
-                }
+                // 能走到这里 ⇒ `f.timeSec > 0` 已由上一条分支保证（`time=0` 空壳不会展示）。
+                // 背景（2026-11-12 23:0x 真机）：服务端可能返回 time=0，此时直接算 age 会显示成
+                // 十几亿秒，把「数据未知」伪装成「数据极旧」—— 那种帧现在一律走上面的失败分支。
+                val age = System.currentTimeMillis() / 1000 - f.timeSec
                 SettingsState.diagFields = mapOf(
-                    "ageSec" to if (age >= 0) age.toString() else "time=0",
+                    "ageSec" to age.toString(),
                     "lfd" to (f.leftFrontDoor?.toString() ?: ""),
                     "lockFL" to (f.doorLockFL?.toString() ?: ""),
                     "gear" to (f.powerGear?.toString() ?: ""),
                     "vs" to (f.vehicleState?.toString() ?: ""),
                 )
+                // 2026-12-08 用户口径「不强求新鲜帧，有效帧即可」：有服务端时间戳就算获取成功。
+                // 帧龄由卡片「数据年龄」那一行如实展示（多旧一眼能看到），不再拿它否决本次结果。
                 SettingsState.diagMessage = "查询成功"
                 // 车型/车牌补全：凭据早于 getVehicleInfo 功能时为空 → 顺手补齐并落盘
                 if (SettingsState.credAutoType.isEmpty()) {

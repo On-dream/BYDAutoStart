@@ -149,11 +149,20 @@ public final class BleAutoLock {
         fire(why);
     }
 
-    /** 复位计时（关开关 / 换车 / 关总开关时调）。 */
+    /**
+     * **彻底结束本会话**（落锁总开关关闭时调）。
+     *
+     * ⚠️ 只有"落锁能力本身不再成立"才该调这里。**不要**因为"下发内容变了"就调 ——
+     * 2026-12-08 实车事故（docs/83）：App 把 `bleAutoLockPowerOff`（落锁时要不要下发
+     * CLOSEAIR，与"该不该落锁"毫无关系）改成 false 重新发布配置 ⇒ 这里把
+     * `sUnlockedAtMs` 清零 ⇒ 人走后 [fire] 第一道闸直接 return ⇒ **整趟不落锁、车通电过夜**。
+     * 当天 App 发布了 30 次配置、其中 `bleAutoLockPowerOff` 变了 7 次，每变一次就丢一次会话。
+     */
     public static void reset() {
         cancel();
         sAttempted.set(false);
         sUnlockedAtMs = 0L;
+        EventLog.INSTANCE.debug("BLE_LOCK_SESSION", "会话已结束（sUnlockedAtMs=0）");
     }
 
     /**
@@ -222,12 +231,22 @@ public final class BleAutoLock {
     }
 
     private static void fire(String why) {
-        if (!enabled()) return;
+        if (!enabled()) {
+            EventLog.INSTANCE.debug("BLE_LOCK_SKIP", "开关已关 ⇒ 不落锁|" + why);
+            return;
+        }
 
         // 本进程没有活会话 ⇒ 绝不是我该锁的车（docs/50「只锁本模块开启的会话」）。
         // 注意"会话"含**命中被 pg 拦下、根本没解锁**那种（2026-12-07，见 onUnlockWithheld）：
         // 那种情况仍然要能落锁，锁不锁由落锁侧 pg 门禁当场复核。
-        if (sUnlockedAtMs == 0L) return;
+        //
+        // ⚠️ 2026-12-08（docs/83）：这一条曾是**静默 return**，把"配置变更误清会话"伪装成
+        // "什么都没发生"，实车查了两轮才定位。以后任何一条挡下都必须留痕。
+        if (sUnlockedAtMs == 0L) {
+            EventLog.INSTANCE.info("BLE_LOCK_SKIP",
+                    "本进程无解锁会话（sUnlockedAtMs=0）⇒ 不落锁|" + why);
+            return;
+        }
 
         // 4.9.4 A：解锁后窗口期内不落锁（docs/54）
         final long remain = suppressRemainMs();
@@ -240,7 +259,10 @@ public final class BleAutoLock {
             return;
         }
 
-        if (!sAttempted.compareAndSet(false, true)) return;
+        if (!sAttempted.compareAndSet(false, true)) {
+            EventLog.INSTANCE.debug("BLE_LOCK_SKIP", "本会话已尝试过落锁 ⇒ 不重复|" + why);
+            return;
+        }
         EventLog.INSTANCE.info("BLE_AUTOLOCK", "判定已离车（" + why + "）→ 发起落锁");
         try {
             BleLocalExec.onLeaveCar(why);
