@@ -131,6 +131,7 @@ object CommandSender {
                 val code = res.body.optString("code", "")
                 if (code == "0") {
                     EventLog.info("SEND", "已下发${label}指令（$commandType）")
+                    onAccepted(label)
                     true
                 } else {
                     EventLog.error("SEND_FAIL",
@@ -142,6 +143,23 @@ object CommandSender {
     } catch (t: Throwable) {
         EventLog.error("SEND_FAIL", "$label 下发失败（码：${t.javaClass.simpleName}），不会自动重试")
         false
+    }
+
+    /**
+     * 命令受理成功后**立即作废取帧串号**（5.0.28，`docs/81`）。
+     *
+     * 命令改变了车辆状态，命令前建立的 `requestSerial` 只会回放命令前的快照
+     * （`docs/80` §9：解锁后那条预热串号被按住 21 s，门值全程未知，第一次开门直接漏掉）。
+     * 所以在 `code=="0"` 的这一刻换号，让下一发读到命令后的新采样。
+     *
+     * 展示/复核链都依赖它，任何异常都不能影响命令本身的结果 ⇒ 异常吞掉。
+     */
+    private fun onAccepted(label: String) {
+        try {
+            WatchRequest.onCommandAccepted(label)
+        } catch (t: Throwable) {
+            EventLog.debug("RT_SESSION", "命令后作废串号异常：${t.javaClass.simpleName}")
+        }
     }
 
     /**
@@ -179,6 +197,7 @@ object CommandSender {
                 val code = res.body.optString("code", "")
                 if (code == "0") {
                     EventLog.info("SEND", "已下发启动指令")
+                    onAccepted("上电")
                     true
                 } else {
                     EventLog.error("SEND_FAIL",
@@ -239,6 +258,7 @@ object CommandSender {
         // code=29"的兜底。复核本身仍然下发即开跑（不等唤醒）——实测首帧要 3~10 s 才上来
         // （docs/65 §7），若等唤醒再查，等于白扔 10 s 预算。
         var woke = false
+        var tries = 0
         while (System.currentTimeMillis() - startTs <= BridgeContract.DEF_VERIFY_TIMEOUT_MS_M2) {
             val elapsedNow = System.currentTimeMillis() - startTs
             if (!woke && elapsedNow >= BridgeContract.WAKE_POWER_VERIFY_MS) {
@@ -259,11 +279,26 @@ object CommandSender {
                     // （若车机休眠时 time 仍每秒变化 → 该 time 是服务端时间，
                     //  G-3 新鲜度判定失效；2026-11-09 09:00 出现 age=0s 而
                     //  powerGear 20 s 不变的可疑组合）
-                    EventLog.debug(
-                        "STATUS",
-                        "复核：age=${age}s，time=${frame.timeSec}，powerGear=${frame.powerGear}" +
-                            "，doorLock=${frame.doorLockFL}，vehicleState=${frame.vehicleState}",
-                    )
+                    //
+                    // ★ 2026-12-08（docs/81 §5）：`time=0` 的空壳帧**单独打一行**。
+                    // 旧实现不区分，直接把字段 0 打出来 —— 2026-12-08 日志里出现
+                    // `复核：age=1796700686s，time=0，powerGear=0，doorLock=0`，
+                    // 读起来像「未上电」，实测只是车机还没上报（下一发就 `powerGear=3`）。
+                    // 判据本来就把这种帧挡掉了（见下面的 `powerGear == 3 && age <= 30`），
+                    // 这里只改日志口径，与 BLE 落锁复核的写法对齐。
+                    tries++
+                    if (frame.timeSec <= 0L) {
+                        EventLog.debug(
+                            "STATUS",
+                            "复核第 $tries 次：车况无时间戳（time=0，车机未上报）→ 不采信",
+                        )
+                    } else {
+                        EventLog.debug(
+                            "STATUS",
+                            "复核第 $tries 次：age=${age}s，time=${frame.timeSec}，powerGear=${frame.powerGear}" +
+                                "，doorLock=${frame.doorLockFL}，vehicleState=${frame.vehicleState}",
+                        )
+                    }
                     if (frame.powerGear == 3 && age <= BridgeContract.FRAME_MAX_AGE_POWER_SEC) {
                         val elapsed = System.currentTimeMillis() - startTs
                         EventLog.info("VERIFY_OK", "复核通过：车辆已上电（下发后 ${elapsed} ms）")

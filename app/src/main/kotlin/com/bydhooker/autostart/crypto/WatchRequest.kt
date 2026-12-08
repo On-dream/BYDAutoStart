@@ -574,28 +574,47 @@ object WatchRequest {
     @Volatile private var lastOfflineLogAt = 0L
 
     /**
-     * 这个 serial 已经**采到过一份陈旧快照**，下一轮必须重新触发。
+     * 这个 serial 对应的**这一份采样已经取到**，下一轮必须重新触发。
      *
      * 【依据】第三方 `qinl-car 3.26.116`（`WatchCloud.kt:3.20.38` 注释）：把同一串号连查
      * 60 次，实质只有 1 次采样 —— 云端对同一 `requestSerial` 返回的是**那一次的快照**，
-     * 不会因为多问几遍就变新（他们实测 42 s 里 request 发了 0 次、result 打了 40 次，
-     * 44 秒的人拉门/上车一次也没采到）。他们的修法就是「每采到一份有效快照就作废串号」。
+     * 不会因为多问几遍就变新。他们的修法就是「每采到一份有效快照就作废串号」。
      *
-     * ★ 2026-12-08（docs/78，用户拍板）：**完全照此办理** —— 读到任何一帧（新鲜或陈旧）
-     * 就作废串号；只有 `code=29` / 空壳（还没采到）时才留着它继续读。
-     * 改前仅在「陈旧/无时间戳」时作废，新鲜帧反而继续复用同一串号，导致整个 TTL 窗口
-     * 反复回放同一份帧（docs/61 的 10~17 s 粒度就是这么来的）。
-     * 成本受 [BridgeContract.RT_TRIGGER_MIN_GAP_MS] 约束（最快 1 次/3 s）。
+     * ★★ 2026-12-08 二次修正（`docs/80`，用户拍板）：作废条件**只认"新鲜帧"** ——
+     * `timeSec > 0` 且 `age ≤ FRAME_MAX_AGE_POWER_SEC`。以下两种一律**保留串号继续读**：
+     *   · `time=0` 空壳：车机正在「采数→加密→上传」，此时换号会打断上传；
+     *   · `time>0` 但超龄的旧帧：云端这一号还没有新采样，换号同样只会拿到更旧的。
+     *
+     * 【为什么必须这么改】5.0.26 的「见帧即换」把上面两种情况也当成废帧换号，实测现号寿命
+     * 被压到 3~4.5 s（84 次换号中 55 次落在 3~4 s），正好打在车机 3~10 s 的上传窗口上 ——
+     * `docs/80` 里 60 s 开窗 15 次换号、新鲜帧 **0** 份、门值可用 **0** 次 ⇒ M1 不上电。
+     * 这与 `docs/57 §8.4` 的「换号快于上传 ⇒ 快照归零」是同一个机理，只是这次由客户端触发。
+     *
+     * 【docs/78 之所以成功】实验脚本用 `read`（纯读、不换号）连查同一串号：先读到旧帧
+     * （age 1264 s）→ 继续读 → 同一串号变成新鲜帧（age 2 s）。生产路径要复现这个行为，
+     * 就必须在"还没采到"期间**按住串号不动**。
+     *
+     * 换号成本仍受 [BridgeContract.RT_TRIGGER_MIN_GAP_MS] 约束；车端完全沉默时由
+     * [BridgeContract.RT_SERIAL_TTL_MS] 兜底（30 s 一次，不再每几秒踢一脚）。
      */
     @Volatile private var rtNeedNewSerial = false
 
     /**
-     * 这次「要换号」的原因（2026-12-08，docs/78）。**只用于日志**，不影响换号动作：
-     * - `sampled`：读到一份新鲜帧 ⇒ 这份采样已取到，主动去要下一份（新语义）；
-     * - `stale`：读到陈旧帧 / `time≤0` ⇒ 这份是废的，必须换；
+     * 这次「要换号」的原因（2026-12-08）。**只用于日志**，不影响换号动作：
+     * - `sampled`：读到一份新鲜帧 ⇒ 这份采样已取到，主动去要下一份；
      * - `ttl`：串号用满 [BridgeContract.RT_SERIAL_TTL_MS] 仍无数据（else 分支）。
+     *
+     * （`stale` 已于 5.0.27 退役：空壳/超龄旧帧不再换号，见 [rtNeedNewSerial] 的说明。）
      */
     @Volatile private var rtNewSerialReason = ""
+
+    /**
+     * 下一次触发可以**插队一次** [BridgeContract.RT_TRIGGER_MIN_GAP_MS] 地板（5.0.28，`docs/81`）。
+     *
+     * 只由 [onCommandAccepted] 置位、由 [ensureSerial] 消费一次。地板的目的是防止
+     * 「网络一断就每 tick 打一次请求」，而「命令刚受理要立刻换号」是相反方向的正当插队。
+     */
+    @Volatile private var rtSkipTriggerFloorOnce = false
 
     /**
      * 本进程**累计换号（重新触发）次数**（2026-12-06，`docs/67` D3 的计量依据）。
@@ -628,6 +647,39 @@ object WatchRequest {
         }
     }
 
+    /**
+     * **命令受理成功后立即作废取帧串号**（5.0.28，`docs/81`）。
+     *
+     * 【为什么】一条 `requestSerial` 只对应**某一次采样**。命令下发前建立的串号
+     * （尤其是 BLE 预热那条）绑的是命令**之前**的快照，之后无论问多少遍都只会回放那一次
+     * （`docs/80` 实测：预热串号活了 30 s，16 次读全是 11:10:44 的旧帧，age 1210→1230 s）。
+     * 命令改变了车辆状态，只有**新串号**才会绑定命令后的新采样 —— 所以命令一受理就换号。
+     *
+     * 【证据】`docs/80` §9：解锁后一直没换号 → 21 s 盲区，门值未知，5 s 那次开门被漏掉；
+     * `docs/68`：命令后 16 s 内换号能拿到 1~2 份新帧，之后 45 s 换号 5 次全空
+     * ⇒ 换号红利集中在命令后十几秒，此刻换号最划算。
+     *
+     * 【注意】换号后新串号头 1~3 s 会回 **`time=0` 空壳**（车机正在采数上传），
+     * 此时必须**按住连读**（`pollOnce` 的 sampled-only 语义已保证），绝不能连换 ——
+     * 连换就是 5.0.26 的死循环。
+     *
+     * 【跨进程】每个被注入进程各有独立的 `WatchRequest` 实例与本进程串号会话，
+     * 而命令下发与取帧/复核**总是同一进程**（BLE→bluetooth、三击→system_server、
+     * 官方 App→host），所以本方法在进程内生效即可，无需跨进程通知。
+     *
+     * @param label 中文动作名，只用于日志
+     */
+    fun onCommandAccepted(label: String) {
+        resetRtSession()
+        // 命令是本进程最高优先级的换号理由：允许它插队一次 3 s 换号地板
+        // （地板是为"网络一断就每 tick 打一次"设计的，不该挡住紧跟命令的换号）
+        rtSkipTriggerFloorOnce = true
+        EventLog.info(
+            "RT_SESSION",
+            "$label 已受理 → 作废当前取帧串号，下一发换新号（跳过换号地板）",
+        )
+    }
+
     private fun serialUsable(cred: Credential, now: Long): Boolean {
         val s = rtSerial
         return !rtNeedNewSerial && s != null && rtVin == cred.vin &&
@@ -645,15 +697,19 @@ object WatchRequest {
         synchronized(rtLock) {
             val now = System.currentTimeMillis()
             if (serialUsable(cred, now)) return rtSerial
-            if (now - rtLastTriggerTryAt < BridgeContract.RT_TRIGGER_MIN_GAP_MS) {
+            if (now - rtLastTriggerTryAt < BridgeContract.RT_TRIGGER_MIN_GAP_MS &&
+                !rtSkipTriggerFloorOnce
+            ) {
                 // 刚触发失败过：不重打（否则网络一断就是每 tick 一次请求风暴）
                 return null
             }
+            // 插队权只消费一次（无论这次触发成败），避免长期挂着一个 bypass
+            rtSkipTriggerFloorOnce = false
             rtLastTriggerTryAt = now
             val oldSerial = rtSerial
-            // 必须在清 `rtNeedNewSerial` 之前捕获：它区分「主动作废旧号」与「TTL 到点换号」
-            val staleForced = rtNeedNewSerial
-            val reason = if (staleForced) rtNewSerialReason else "ttl"
+            // 必须在清 `rtNeedNewSerial` 之前捕获：它区分「采到了要下一份」与「TTL 到点兜底」
+            val userForced = rtNeedNewSerial
+            val reason = if (userForced) rtNewSerialReason else "ttl"
             val waitedMs = if (oldSerial != null) now - rtTriggeredAt else 0L
             val s = guardedStep(leftMs) { rtRequest(cred) }
             if (s == null) {
@@ -677,8 +733,6 @@ object WatchRequest {
                     oldSerial == null -> "新触发 serial=…${s.takeLast(4)}（本次窗口第一帧）"
                     reason == "sampled" -> "已采到一份新鲜帧 → 作废旧号换新触发 serial=…${s.takeLast(4)}" +
                         "（现号用了 ${waitedMs}ms）"
-                    reason == "stale" -> "上一份快照陈旧/无时间戳 → 换号重新触发 serial=…${s.takeLast(4)}" +
-                        "（现号只用了 ${waitedMs}ms）"
                     else -> "serial 用满 ${waitedMs}ms 无新数据 → 重新触发 serial=…${s.takeLast(4)}"
                 },
             )
@@ -693,8 +747,9 @@ object WatchRequest {
      * 还会把云端推向限流。节流期内直接交回上一次的结论
      * （[FetchOutcome.NoData] 的 `sessionAgeMs` 会重新算），调用方不会因此空转。
      *
-     * 【与换号的关系】本方法**只读**，不触发上传；读到帧后由下方的「见帧即换」置
+     * 【与换号的关系】本方法**只读**，不触发上传；只有读到**新鲜帧**时才由下方置
      * `rtNeedNewSerial`，真正的换号发生在下一次 `ensureSerial`（受 3 s 地板约束）。
+     * 空壳（`time=0`）/ 超龄旧帧**不动串号**，靠同一串号连读等车机把新采样推上来。
      *
      * @param force 忽略节流（模块 App 手动"获取车况"按钮用）
      */
@@ -711,23 +766,21 @@ object WatchRequest {
                 }
             }
             val o = guardedStep(leftMs) { rtResult(cred, serial) } ?: FetchOutcome.Failed("budget")
-            // ★ 2026-12-08（docs/78，用户拍板）：**拿到任何一帧都作废串号**，下轮换新触发。
+            // ★ 2026-12-08 二次修正（docs/80，用户拍板）：**只有"新鲜帧"才作废串号**。
             //
-            // 云端对同一个 requestSerial 只回「那一次采样」的快照，不会因为多问几遍就变新
-            // （第三方 qinl-car 3.26.116 实测：同一串号连查 60 次只有 1 次采样，见
-            // WatchCloud.kt:698 的 3.20.38 注释）。所以「读到一帧」等于「这份采样已经取到」，
-            // 必须立刻去要下一份，而不是把它留在串号里反复回放。
-            //
-            // 改前只在「陈旧 / time≤0」时置位，**新鲜帧反而继续复用同一串号** —— 于是整个
-            // TTL 窗口（10 s）里反复读到的是同一份帧，采样密度被压在 10~17 s（docs/61）。
-            // docs/78 实测：改成「见帧即换」后，40 s 拿到 5 份新鲜帧，步进 5~6 s。
+            // 语义：`time>0 && age≤30` ⇒ 这份采样确实取到了，它不会再来第二遍，去要下一份。
+            // 其余两种**必须保留串号继续读**：
+            //   · `time=0` 空壳 —— 车机正在采数/加密/上传（3~10 s），此刻换号 = 打断上传；
+            //   · `time>0` 但超龄 —— 云端这一号还没有新采样，换号只会拿到更旧的。
+            // 5.0.26 把这两种也当废帧换号，实测现号寿命被压到 3~4.5 s，60 s 开窗 0 份新鲜帧
+            // （docs/80）。docs/78 实验之所以拿到 5 份，正是靠"还采到时按住串号不动"。
             if (o is FetchOutcome.Frame) {
                 val age = System.currentTimeMillis() / 1000 - o.frame.timeSec
-                val stale = o.frame.timeSec <= 0L || age > BridgeContract.FRAME_MAX_AGE_POWER_SEC
-                rtNeedNewSerial = true
-                // 区分两种作废原因，只用于日志（换号动作本身相同）：
-                //   sampled = 采到新鲜帧，主动去要下一份；stale = 拿到的是废帧/无时间戳
-                rtNewSerialReason = if (stale) "stale" else "sampled"
+                val sampled = o.frame.timeSec > 0L && age <= BridgeContract.FRAME_MAX_AGE_POWER_SEC
+                if (sampled) {
+                    rtNeedNewSerial = true
+                    rtNewSerialReason = "sampled"
+                }
             }
             rtLastPollAt = System.currentTimeMillis()
             rtLastOutcome = o
@@ -739,14 +792,14 @@ object WatchRequest {
      * **纯读**（5.0.17，2026-12-06）：只用当前已有 serial 查一次结果，
      * **不触发、不换号、不作废串号、不更新节流时间**。
      *
-     * 【与 `pollStatus` 的区别】`pollStatus` 走 `ensureSerial`，且 2026-12-08 起
-     * 「**读到任何一帧就作废串号**」（见 `pollOnce` 的「见帧即换」）⇒ 下一发必然重新触发。
-     * 那套语义是**生产取帧**要的（"这份采样取到了，去要下一份"），但它使
-     * 「唤醒之后不换号到底能读到什么」这个问题**永远测不出来** —— 每次读都在换号，
-     * 分不清新帧是唤醒带来的还是换号带来的。
+     * 【与 `pollStatus` 的区别】`pollStatus` 走 `ensureSerial`，2026-12-08 起
+     * 「**读到新鲜帧就作废串号**」（见 `pollOnce`）⇒ 取到一份就必然去要下一份。
+     * 但空壳/超龄旧帧不会换号（5.0.27 起），所以两者现在的差别只剩"取到之后"：
+     * `pollStatus` 采集完会自动滚动，本方法永远按住同一个串号。
+     * 本方法用于「唤醒之后不换号到底能读到什么」这类对照观察，以及 `docs/78` 的实验口径。
      *
-     * 本方法就是那个"只读不动"的参照。**不要在生产路径里用它取帧**：
-     * serial 用满后它会一直回放同一份旧帧（第三方实测：同一串号连查 60 次只有 1 次采样）。
+     * **不要在生产路径里用它取帧**：serial 用满后它会一直回放同一份旧帧
+     * （第三方实测：同一串号连查 60 次只有 1 次采样）。
      */
     fun peek(cred: Credential?, budgetMs: Long = 2_500L): FetchOutcome {
         if (cred == null) return FetchOutcome.Failed("noCred")
