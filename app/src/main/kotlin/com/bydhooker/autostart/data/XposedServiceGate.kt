@@ -483,7 +483,7 @@ object XposedServiceGate {
     }
 
     fun writeBleScreenThreshold(v: Int) {
-        val clamped = v.coerceIn(-90, -60)
+        val clamped = v.coerceIn(-90, -50)
         editor()?.putInt(BridgeContract.KEY_BLE_SCREEN_THRESHOLD, clamped)?.commit()
         SettingsState.bleScreenThreshold = clamped
         // 解锁阈值被调高（变严格）时，落锁阈值可能"大于解锁阈值"了 —— 一起夹住并落盘，
@@ -497,7 +497,7 @@ object XposedServiceGate {
     }
 
     fun writeBlePocketThreshold(v: Int) {
-        val clamped = v.coerceIn(-90, -60)
+        val clamped = v.coerceIn(-90, -50)
         editor()?.putInt(BridgeContract.KEY_BLE_POCKET_THRESHOLD, clamped)?.commit()
         SettingsState.blePocketThreshold = clamped
         republishBleConfig()

@@ -234,12 +234,11 @@ private fun BlePickCard() {
             // 缩成短句后与右侧数值拉开自然间距（与设置页 slider 同一观感）。
             summary = "数值越负越容易触发",
             valueText = "${SettingsState.bleScreenThreshold} dBm",
-            // 2026-11-30 用户拍板：上界由 -40 收到 **-60**。
-            // -40~-59 那段实际不可用（人在车门外 1~3 m 也就 -50 上下，要求 ≥-40
-            // 永远触发不了），留在滑块上只是把有效行程压扁；收到 -60 后整条行程都能用。
-            valueRange = -90f..-60f,
-            // Compose 的 steps = 中间刻度数（不含两端）。-90..-60 跨 30、步长 1 ⇒ 30 段 ⇒ 29
-            steps = 29,
+            // 2026-11-30 用户拍板：上界由 -40 收到 -60；2026-12-10 再放到 **-50**
+            // （贴车实测 -44~-52，放到 -50 可以把要求收紧到「必须贴到车边才解」）。
+            valueRange = -90f..-50f,
+            // Compose 的 steps = 中间刻度数（不含两端）。-90..-50 跨 40、步长 1 ⇒ 40 段 ⇒ 39
+            steps = 39,
             onValueChangeFinished = {
                 XposedServiceGate.writeBleScreenThreshold(SettingsState.bleScreenThreshold)
             },
@@ -563,8 +562,9 @@ private fun BleScreenCard() {
             title = "口袋模式解锁阈值",
             summary = "数值越负越容易触发",
             valueText = "${SettingsState.blePocketThreshold} dBm",
-            valueRange = -90f..-60f,
-            steps = 29,
+            valueRange = -90f..-50f,
+            // 与「解锁阈值」同口径：-90..-50 跨 40、步长 1 ⇒ 39 个中间刻度
+            steps = 39,
             onValueChangeFinished = {
                 XposedServiceGate.writeBlePocketThreshold(SettingsState.blePocketThreshold)
             },
