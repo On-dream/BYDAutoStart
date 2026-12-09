@@ -115,7 +115,6 @@ public final class WindowSim {
         int reads = 0;
         int usableN = 0;
         long cycleStartAt = 0L;
-        long lastStart = 0L;
         long sumCycleMs = 0L;
         long maxCycleMs = 0L;
         int readsThisCycle = 0;
@@ -125,7 +124,7 @@ public final class WindowSim {
         com.bydhooker.autostart.data.XposedServiceGate.INSTANCE.refreshConfigStore();
 
         log("SIM_START", "模拟开窗 " + durationMs + "ms｜规则：一轮 = 换号 + 唤醒 → 只读不催 → "
-                + "有效帧或 " + BridgeContract.POLL_CYCLE_MAX_MS + "ms｜轮间地板 "
+                + "有效帧（不早于本窗）或 " + BridgeContract.POLL_CYCLE_MAX_MS + "ms｜轮间地板 "
                 + com.bydhooker.autostart.bridge.ConfigStore.INSTANCE.getPollCycleMinMs() + "ms"
                 + "（设置页「轮询间隔」）｜读间隔 " + TICK_INTERVAL_MS + "ms"
                 + "（只读，不发车控）");
@@ -136,17 +135,20 @@ public final class WindowSim {
             // ---- 是否开新一轮（与 StatusPoller.tick 同一条判定） ----
             boolean needNew = cycleStartAt <= 0L ||
                     (tickStart - cycleStartAt >= BridgeContract.POLL_CYCLE_MAX_MS);
-            long sinceLastStart = lastStart <= 0L ? Long.MAX_VALUE : tickStart - lastStart;
+            // ★ 5.1.11 / F3：地板从「上一次成功触发」算，不从本轮起点算（同 StatusPoller）
+            long lastTriggerAt = WatchRequest.INSTANCE.lastTriggerAtMs();
+            long sinceLastStart = lastTriggerAt <= 0L ? Long.MAX_VALUE : tickStart - lastTriggerAt;
             // 门槛取运行时配置（= 设置页「轮询间隔」滑块 3/4/5 s），与 StatusPoller 同源
+            boolean roundStartedNow = false;
             if (needNew
                     && sinceLastStart
                     >= com.bydhooker.autostart.bridge.ConfigStore.INSTANCE.getPollCycleMinMs()) {
                 // 换号在唤醒之前：新号必须绑「唤醒之后」的采样（docs/87）
                 WatchRequest.INSTANCE.resetRtSession();
                 cycleStartAt = tickStart;
-                lastStart = tickStart;
                 readsThisCycle = 0;
                 cycles++;
+                roundStartedNow = true;
                 boolean woke = WakeGate.INSTANCE.awake(
                         cred, "SIM 第 " + cycles + " 轮（换新号后）", true);
                 if (woke) wakes++;
@@ -154,11 +156,12 @@ public final class WindowSim {
                         + (woke ? "已唤醒" : "唤醒未发出"));
             }
 
-            // ---- 取帧（每 tick 一次，不唤醒） ----
+            // ---- 取帧（每 tick 一次，不唤醒；F2：只有开轮那次允许换号） ----
             long remain = end - System.currentTimeMillis();
             if (remain < 700L) break;
             long budget = Math.min(remain, FRAME_BUDGET_MS);
-            FetchOutcome o = WatchRequest.INSTANCE.pollStatus(cred, budget, 2, 800L, false);
+            FetchOutcome o = WatchRequest.INSTANCE.pollStatus(
+                    cred, budget, 2, 800L, false, roundStartedNow);
             long cost = System.currentTimeMillis() - tickStart;
             reads++;
             readsThisCycle++;
@@ -167,14 +170,19 @@ public final class WindowSim {
                 StatusFrame f = ((FetchOutcome.Frame) o).getFrame();
                 long age = f.getTimeSec() > 0L
                         ? (System.currentTimeMillis() / 1000L - f.getTimeSec()) : -1L;
-                boolean ok = f.getTimeSec() > 0L
+                // 与生产侧 isUsableFrame 同口径（5.1.11 / F1）：字段齐全 **且不早于本窗**
+                long floorSec = t0 / 1000L - BridgeContract.ROUND_FRAME_SKEW_SEC;
+                boolean fieldsOk = f.getTimeSec() > 0L
                         && f.getLeftFrontDoor() != null && f.getDoorLockFL() != null;
+                boolean inWindow = f.getTimeSec() >= floorSec;
+                boolean ok = fieldsOk && inWindow;
                 log("SIM_READ", "第 " + cycles + " 轮 读#" + readsThisCycle
                         + " dt=+" + (tickStart - t0) + "ms tick=" + cost + "ms"
                         + " time=" + f.getTimeSec() + " age=" + age + "s"
                         + " 门=" + nz(f.getLeftFrontDoor()) + " 锁=" + nz(f.getDoorLockFL())
                         + " 电=" + nz(f.getPowerGear())
-                        + (ok ? " ⇒ 有效" : " ⇒ 无效（空壳）"));
+                        + (ok ? " ⇒ 有效"
+                            : (fieldsOk ? " ⇒ 无效（早于本窗）" : " ⇒ 无效（空壳）")));
                 if (ok && cycleStartAt > 0L) {
                     long len = System.currentTimeMillis() - cycleStartAt;
                     sumCycleMs += len;

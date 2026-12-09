@@ -108,25 +108,26 @@ private fun ParamsCard() {
         CardDivider()
         SliderRow(
             label = "轮询间隔",
-            valueSec = SettingsState.pollIntervalSec,
-            // ★ 2026-12-08（5.1.10 用户要求）：**语义改为「两轮之间隔多久」**，文案不变。
+            // ★ 2026-12-09（5.1.12，用户要求 A）：档位从 3/4/5 s 改成 **2.5/3.5/4.5 s**。
             //
-            // 取值范围 1..3 → **3..5**（3 个点：3 s / 4 s / 5 s）。
-            // 旧语义是 tick（多久读一次车况）；周期制之后 tick 固定 1 s，真正决定节奏的是
-            // `POLL_CYCLE_MIN_MS`。现在这个滑块直接驱动它（`ConfigStore.pollCycleMinMs`），
-            // 所以滑块值 = 实际每轮间隔，不再经由"tick 网格"间接影响。
+            // 【单位 = 0.1 s】滑块传的是 Int，表达 2.5 只能换单位：`25/35/45` ⇒ 2.5/3.5/4.5 s。
+            // 显示由 valueText 钩子格式化（`25 → "2.5 秒"`），持久化仍是毫秒（`1500..4500`）。
             //
-            // 下限 3 s 不是随便定的：换号地板 2.5 s + 唤醒 HTTP 约 0.5 s，
-            // 小于 3 s 会被地板挡回，那一轮「打过唤醒却一帧没取」（docs/90 §1.2）。
-            range = 3..5,
+            // 【为什么降 0.5 s】F3 把 MIN 改成从**真实触发**起算，中间隔着约 0.35 s 的唤醒 HTTP，
+            // 落到 1 s 的 tick 网格上就整整多等一格 ⇒ 实测 4 s 一轮（`docs/94` §4）。
+            // 2.5 s 时 tick 3 判 `3.0−0.35 ≥ 2.5` 通过 ⇒ 回到 3 s 一格；
+            // 而「冻结快照抑制」实际仍是 3 s（门槛只在 tick 上判，2.5 必然落到第 3 格）。
+            valueSec = SettingsState.pollIntervalMs / 100,
+            range = 25..45,
             gray = "越短发现开门越快",
             enabled = editable,
-            // 用 miuix 官方 `showKeyPoints`：`steps = (5-3)/1 - 1 = 1` ⇒ 3 个刻度点
-            // （3 s / 4 s / 5 s）落在正确位置。
+            // 两档之间 10（0.1s 单位）= 10 ⇒ (45−25)/10 − 1 = 1 个中间档，正好 3 个点。
+            step = 10,
             showKeyPoints = true,
-            onChange = { SettingsState.pollIntervalSec = it },
-            onCommit = { XposedServiceGate.writePollIntervalSec(it) },
-            readLatest = { SettingsState.pollIntervalSec },
+            valueText = { d -> if (d % 10 == 0) "${d / 10} 秒" else "${d / 10}.${d % 10} 秒" },
+            onChange = { SettingsState.pollIntervalMs = it * 100 },
+            onCommit = { XposedServiceGate.writePollIntervalMs(it * 100) },
+            readLatest = { SettingsState.pollIntervalMs / 100 },
         )
         // 2026-12-08（5.1.10 用户要求）：「数据龄上限」滑块**整条删除**。
         // 门值帧龄改为固定常量 `BridgeContract.FRAME_DOOR_MAX_AGE_SEC`（取值仍是 30 s，行为不变）。
@@ -172,6 +173,13 @@ private fun SliderRow(
      *     故统一用 [snapToStep] 吸附到最近档位（显示、回调、提交三处都用吸附后的值）。
      */
     step: Int = 1,
+    /**
+     * 右侧数值文案（2026-12-09，5.1.12）。
+     *
+     * 默认「N 秒」；「轮询间隔」有 0.5 s 档位时用 `25 → "2.5 秒"` 这种格式化，
+     * 滑块内部仍走 Int（单位由调用方决定：秒 / 0.1 秒）。
+     */
+    valueText: (Int) -> String = { "$it 秒" },
 ) {
     val shown = snapToStep(valueSec, range, step)
     SliderPreference(
@@ -179,7 +187,7 @@ private fun SliderRow(
         onValueChange = { onChange(snapToStep(it.toInt(), range, step)) },
         title = label,
         summary = gray,
-        valueText = "$shown 秒",
+        valueText = valueText(shown),
         valueRange = range.first.toFloat()..range.last.toFloat(),
         steps = ((range.last - range.first) / step - 1).coerceAtLeast(0),
         onValueChangeFinished = { onCommit(snapToStep(readLatest(), range, step)) },

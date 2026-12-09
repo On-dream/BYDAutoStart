@@ -198,10 +198,14 @@ object ConfigStore {
         private set
 
     /**
-     * 周期制「两轮最小间隔」的**运行时值**（ms），已 clamp 到滑块支持的 3~5 s。
+     * 周期制「两轮最小间隔」的**运行时值**（ms），已 clamp 到滑块支持的 2.5~4.5 s。
      *
      * 消费点：`StatusPoller.tick()` 与 `CommandSender.verifyInternal()` 的
      * `sinceLastStart >= …` 门槛。
+     *
+     * 【2026-12-09 5.1.12：3 000 → 2 500】地板改从真实触发起算（F3）后，MIN 多出约 0.35 s
+     * 的唤醒偏移，落到 1 s tick 网格上会整整多等一格（实测 4 s 一轮，`docs/94` §4）。
+     * 取 2.5 s 后 tick 3 即可开门（`3.0−0.35 ≥ 2.5`），回到 3 s 一格。
      */
     val pollCycleMinMs: Long
         get() = pollIntervalMs

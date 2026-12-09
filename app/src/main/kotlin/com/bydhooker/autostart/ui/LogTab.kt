@@ -377,13 +377,17 @@ private fun LogActions() {
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         // 清空 —— 危险操作：中性底 + 红色内容（图标 + 文字）。
+        //
+        // ★ 2026-12-09（用户要求）：**改为弹二次确认，且清的是全部日志**。
+        // 原来这里直接 `EventLog.clear()`（只清本进程），点完导出一看宿主端/蓝牙侧
+        // 的旧记录一条不少，像没生效。现在只置位 `showClearLogDialog`，
+        // 真正的清空在 `ClearLogDialog` 的确认回调里跑（`LogCleaner.clearAll()`，含 root）。
         Button(
             onClick = {
-                // 清本进程 events.log（授权流事件）；宿主侧经导出/重装管理
-                com.bydhooker.autostart.core.EventLog.clear()
-                SettingsState.logEntries = emptyList()
+                if (SettingsState.clearingLogs) return@Button
+                SettingsState.showClearLogDialog = true
             },
-            enabled = true,
+            enabled = !SettingsState.clearingLogs,
             modifier = Modifier.weight(1f),
             cornerRadius = 16.dp,
             minWidth = 0.dp,
@@ -399,7 +403,7 @@ private fun LogActions() {
                 tint = MiuixTheme.colorScheme.error,
             )
             BhText(
-                text = "清空",
+                text = if (SettingsState.clearingLogs) "清空中…" else "清空",
                 slot = BhTextStyle.Button,
                 color = MiuixTheme.colorScheme.error,
                 modifier = Modifier.padding(start = 6.dp),

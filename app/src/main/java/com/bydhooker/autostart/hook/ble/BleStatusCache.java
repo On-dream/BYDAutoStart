@@ -1,10 +1,13 @@
 package com.bydhooker.autostart.hook.ble;
 
 import com.bydhooker.autostart.bridge.BridgeContract;
+import com.bydhooker.autostart.bridge.ConfigStore;
 import com.bydhooker.autostart.core.BleConfig;
+import com.bydhooker.autostart.core.BleHitDetector;
 import com.bydhooker.autostart.core.CredentialVault;
 import com.bydhooker.autostart.core.EventLog;
 import com.bydhooker.autostart.core.WakeGate;
+import com.bydhooker.autostart.core.WindowManager;
 import com.bydhooker.autostart.crypto.WatchRequest;
 import com.bydhooker.autostart.model.Credential;
 import com.bydhooker.autostart.model.FetchOutcome;
@@ -55,6 +58,32 @@ public final class BleStatusCache {
     /** 单次读取的最小预算，低于它连一次 request+result 往返都跑不完。 */
     private static final long MIN_READ_BUDGET_MS = 1_200L;
 
+    /**
+     * 「保温」的一轮 = **换号 + 一发唤醒 → 每 1 s 只读不催 → 拿到有效车况或满 10 s**。
+     *
+     * 【为什么改成周期制（2026-12-09 5.1.18，用户口径）】
+     * 「保温的时候逻辑应该像开窗的时候一样，获取到有效车况再换号。但不必刷新基线」。
+     *
+     * 旧写法是「换号 → **立刻读一次** → 3 s 后再换号」，而换号后的首读几乎必然是空壳
+     * （车端要 ~2 s 才把这次采样传上来，`docs/90` §8 实测 18/18 轮都是第 3 次读才命中）
+     * ⇒ 18:56 那窗保温 4 轮全是 `time=0`，日志写着「新鲜帧 0 个」，读起来像没生效。
+     * 现在与 `StatusPoller` 同构：一轮内**同一个号**每秒读一次，拿到有效车况才结束本轮，
+     * 下一轮才换号。读数才有意义，车端沉默时也不会卡死（满 [KEEPWARM_CYCLE_MAX_MS] 换号重来）。
+     */
+    private static final long KEEPWARM_TICK_MS = 1_000L;
+
+    /** 保温总时长上限（与 M1 窗口同预算：人还在车边晃这么久都够了）。 */
+    private static final long KEEPWARM_MAX_MS = 60_000L;
+
+    /** 保温单轮上限（= 开窗的 `POLL_CYCLE_MAX_MS`）：这么久了还没有效车况 ⇒ 换号重来。 */
+    private static final long KEEPWARM_CYCLE_MAX_MS = 10_000L;
+
+    /** 保温里单次读取的预算（< tick，保证一次慢读不拖垮整轮节拍）。 */
+    private static final long KEEPWARM_READ_BUDGET_MS = 1_500L;
+
+    /** 「这份帧算新鲜」的判定线（只用于保温日志统计，不参与任何判定）。 */
+    private static final long KEEPWARM_FRESH_SEC = 5L;
+
     private static final ExecutorService PRE = Executors.newSingleThreadExecutor(r -> {
         Thread t = new Thread(r, "BYDHK-BLE-STATUS");
         t.setDaemon(true);
@@ -62,6 +91,27 @@ public final class BleStatusCache {
     });
 
     private static final AtomicBoolean PRIMING = new AtomicBoolean(false);
+
+    /**
+     * 「未预热」日志节流（2026-12-09 5.1.16）。
+     *
+     * `startPrewarm()` 由扫描回调逐帧调用，一秒可能来好几帧 —— 不节流会把 256 KB 的
+     * 环形日志刷满（`staleStreak` 那套限流就是为此加的）。这里按**原因**去重：
+     * 同一原因 {@link #PREWARM_SKIP_LOG_GAP_MS} 内只留一行，原因变化立刻再打一条。
+     */
+    private static final long PREWARM_SKIP_LOG_GAP_MS = 30_000L;
+    private static volatile String sLastSkipKey = "";
+    private static volatile long sLastSkipLogAt = 0L;
+
+    /**
+     * `startPrewarm()` 被调用过多少次（进程内累计，只进日志）。
+     *
+     * 【为什么需要】预热只由「rssi < enter 的帧」触发（`BleScanHook`）—— 若人快速走近、
+     * 第一帧就已经达标，这个分支**一次都不会进**，四条早退日志自然也一条不出，
+     * 现象上就是"没有基线却查不出原因"（`docs/103`：18:23 窗连续 2.5 min 一条弱信号帧都没有）。
+     * 有它就能一眼分清「调了但被早退」和「压根没走到这一步」。
+     */
+    private static volatile int sPrewarmCalls = 0;
 
     // ---- 基线（一份）----
     private static volatile boolean sHave = false;
@@ -95,18 +145,53 @@ public final class BleStatusCache {
      * {@link BridgeContract#PREWARM_MAX_TRIGGERS} 次，拿到第一帧可用即停。
      */
     public static void startPrewarm() {
-        if (sHave && !sUsed) return;
+        sPrewarmCalls++;
+        // ★ 2026-12-09（5.1.16）：四条早退路径**全部落一条节流日志**。
+        // 原来它们一条都不打（`docs/103` ③），于是「这次为什么没预热」只能靠
+        // `BLE_FRAME` 为空去反推 —— 18:23 那窗查了半天才确认「一帧弱信号都没收到」。
+        if (sHave && !sUsed) {
+            skip("hasBaseline", "已有未消费基线（命中直接用，零延迟）");
+            return;
+        }
         // D9：夜间且未开「夜间可用」⇒ 不为一个不会发生的解锁去发云端请求
-        if (BleConfig.INSTANCE.nightBlocked()) return;
+        if (BleConfig.INSTANCE.nightBlocked()) {
+            skip("night", "夜间且未开「夜间可用」");
+            return;
+        }
         long now = System.currentTimeMillis();
-        if (now - sLastTryTs < PREWARM_RETRY_COOLDOWN_MS) return;
-        if (!PRIMING.compareAndSet(false, true)) return;
+        long sinceLast = now - sLastTryTs;
+        if (sinceLast < PREWARM_RETRY_COOLDOWN_MS) {
+            skip("cooldown", "距上次预热不足 " + (PREWARM_RETRY_COOLDOWN_MS / 1000)
+                    + "s 冷却（还差 " + (PREWARM_RETRY_COOLDOWN_MS - sinceLast) + "ms）");
+            return;
+        }
+        if (!PRIMING.compareAndSet(false, true)) {
+            skip("running", "上一轮预热还在跑（会话未收工）");
+            return;
+        }
         sLastTryTs = now;
+        // 真正开跑：清掉节流状态，让下一次「未预热」能立刻打出来
+        sLastSkipKey = "";
         try {
             PRE.execute(BleStatusCache::prewarmSession);
         } catch (Throwable t) {
             PRIMING.set(false);
         }
+    }
+
+    /**
+     * 「未预热」日志（按原因节流，见 [PREWARM_SKIP_LOG_GAP_MS]）。
+     *
+     * 只在 DEBUG 级：正常运行时（车醒着、或已有基线）它每 30 s 一行，属背景噪声；
+     * 真要排查「为什么没预热」时把日志级别打开即可看到完整的四类原因。
+     */
+    private static void skip(String key, String detail) {
+        long now = System.currentTimeMillis();
+        String last = sLastSkipKey;
+        if (key.equals(last) && now - sLastSkipLogAt < PREWARM_SKIP_LOG_GAP_MS) return;
+        sLastSkipKey = key;
+        sLastSkipLogAt = now;
+        EventLog.INSTANCE.debug("BLE_PREFETCH", "未预热：" + detail);
     }
 
     /** 预热会话本体（跑在 [PRE] 线程）。 */
@@ -115,6 +200,8 @@ public final class BleStatusCache {
         long deadline = t0 + BridgeContract.PREWARM_BUDGET_MS;
         int reads = 0;
         int rotations = 0;
+        /** 基线是否超龄（= 车在睡）⇒ 预热收工后要不要接「保温」。 */
+        boolean staleBaseline = false;
         String why = "超时";
         try {
             Credential cred = CredentialVault.INSTANCE.current();
@@ -142,6 +229,10 @@ public final class BleStatusCache {
                     if (accept(f, "预热")) {
                         store(f);
                         why = "已取到可用帧";
+                        // 2026-12-09（5.1.14，用户口径）：**基线照旧不重取**，只在发现这份基线
+                        // 已经超龄（= 车在睡）时补一发唤醒 —— 把「唤醒→首采样 11 s」摊在
+                        // 「人从几米外走到车门」这段路上，而不是摊在开窗那一刻（`docs/99`）。
+                        staleBaseline = wakeIfBaselineStale(f, cred);
                         break;
                     }
                 }
@@ -162,6 +253,14 @@ public final class BleStatusCache {
                     + (sHave && !sUsed
                     ? "｜基线 speed=" + sSpeed + " km/h，time=" + sTimeSec
                     : "｜本次未取到可用帧，命中时改走唤醒分支"));
+            // ★ 2026-12-09（5.1.15 用户拍板方案 A）：车在睡 ⇒ 预热收工后**接着保温**。
+            //
+            // 【为什么一发唤醒不够】`docs/101` 实测：预热在 rssi=−96（10 m 外）就触发，
+            // 距命中 36 s；那一发唤醒只换来 1 份采样（11 s 后），之后车又睡了，
+            // 于是解锁后头 10 s 只能回放 25 分钟前的快照，「解锁 3 s 就拉门」必然漏。
+            if (staleBaseline && sHave && !sUsed) {
+                keepwarmSession(cred);
+            }
         } catch (Throwable t) {
             EventLog.INSTANCE.debug("BLE_PREFETCH",
                     "预热异常：" + t.getClass().getSimpleName());
@@ -197,6 +296,22 @@ public final class BleStatusCache {
     /** 最近一次判定所用帧的车速（NaN = 未知）。仅日志/诊断用。 */
     public static double lastSpeed() {
         return sVerdictSpeed;
+    }
+
+    /**
+     * 最近一次判定所用帧的 `time`（0 = 还没判过）。仅日志/诊断用。
+     *
+     * 【为什么要暴露】5.1.15 的日志写「静止（唤醒后取到新帧）」，但 18:23 那窗实到的是
+     * `age=144s` 的旧帧（`docs/103` ①）—— `accept()` 从来不看帧龄，文案却说"新帧"，
+     * 排查时极易误判成"唤醒生效了"。改成打真实帧龄，别再靠猜。
+     */
+    public static long lastTimeSec() {
+        return sVerdictTimeSec;
+    }
+
+    /** 进程内累计调用 `startPrewarm()` 的次数（0 = 从未走到预热的帧分支）。仅日志/诊断用。 */
+    public static int prewarmCalls() {
+        return sPrewarmCalls;
     }
 
     private static void markVerdict(double speed, int powerGear, long timeSec) {
@@ -320,6 +435,203 @@ public final class BleStatusCache {
     private static StringBuilder add(StringBuilder sb, String name) {
         if (sb == null) return new StringBuilder(name);
         return sb.append('/').append(name);
+    }
+
+    /**
+     * 基线超龄 ⇒ **补一发唤醒**（2026-12-09 5.1.14，用户口径：只补唤醒，不重取基线）。
+     *
+     * 【为什么】预热只做 `read + 换号`、从不发唤醒，而实测证明「只 trigger 不唤醒，
+     * 深睡车端一份采样都不出」（`docs/68` R 组、`docs/99` 11:55 窗）。于是出现：
+     * 预热拿到的是 **8 分钟前**的快照 ⇒ 解锁后头 10 s 只能回放它 ⇒ 用户 3 s 就拉门时，
+     * 「门开」这个事实还没进云端 ⇒ 漏检，只能开第二次门。
+     *
+     * 判据 = [BridgeContract#PREWARM_STALE_WAKE_SEC]。超龄才发，车端还在出数
+     * （age ≤ 30 s）时**一个字都不变**，不多打一发云端的唤醒。
+     *
+     * 唤醒走统一出口 [WakeGate]（3 s 去重地板）；被去重或失败都不影响预热结果 ——
+     * 基线仍然可用、仍然零延迟，只是"提前叫醒"这一脚没踢出去而已。
+     *
+     * @return true = 这份基线**超龄**（车在睡）⇒ 调用方应接着跑 [keepwarmSession]
+     */
+    private static boolean wakeIfBaselineStale(StatusFrame f, Credential cred) {
+        long age = System.currentTimeMillis() / 1000L - f.getTimeSec();
+        if (age <= BridgeContract.PREWARM_STALE_WAKE_SEC) {
+            return false;
+        }
+        boolean woke = WakeGate.INSTANCE.awake(cred,
+                "预热基线超龄（age=" + age + "s，车在睡，提前叫醒）");
+        EventLog.INSTANCE.info("BLE_PREFETCH", "基线超龄：age=" + age + "s > "
+                + BridgeContract.PREWARM_STALE_WAKE_SEC + "s（车在睡）→ 补一发唤醒"
+                + (woke ? "（已发出）" : "（被去重/失败，已有在途唤醒）")
+                + "｜基线沿用，不重取");
+        return true;
+    }
+
+    /**
+     * **保温**（2026-12-09 5.1.15，用户拍板方案 A）：预热之后让车端保持"醒着出数"。
+     *
+     * 【为什么需要】`docs/101` 实测三件事：
+     * ① 唤醒 → 第一份采样要 **11 s**；
+     * ② 一次唤醒只换来 **1 份**采样，之后车睡回去（14:57:56 唤醒 → 14:58:07 一份 → 37 s 空档）；
+     * ③ 一旦**持续催**，采样稳定在 **1~3 s 一份**（14:58:44 → 14:58:47 只隔 3 s）。
+     * 而「解锁 → 拉门」只有 3 s ⇒ 只有让数据流在解锁那一刻**已经在跑**，才抓得到。
+     *
+     * 【做什么】按 [KEEPWARM_TICK_MS]（3 s）循环：`唤醒(force) → 换号 → 只读`。
+     * **不判门、不下发**（车还锁着，门不可能真开），读到什么都只进 DEBUG 日志。
+     *
+     * 【什么时候停】任一条件成立即停，绝不与开窗轮询抢号：
+     * · 基线被消费（解锁已放行）—— 开窗轮询接手；
+     * · 状态机离开 IDLE（命中/被 pg 挡）—— 同上；
+     * · 窗口已开 —— 同上（双保险）；
+     * · 满 [KEEPWARM_MAX_MS]（60 s）。
+     *
+     * 【代价，已知并接受】人站车边/路过会持续催车端（最坏 20 发唤醒）。
+     * 量与开窗期完全同级（实测 20 发/60 s 无限流）。
+     */
+    private static void keepwarmSession(Credential cred) {
+        long t0 = System.currentTimeMillis();
+        long deadline = t0 + KEEPWARM_MAX_MS;
+        long roundStart = 0L;        // 本轮起始（0 = 本轮已结束、可以换号开下一轮）
+        int rounds = 0;
+        int fresh = 0;
+        int readsThisRound = 0;
+        String stop = "到达 " + (KEEPWARM_MAX_MS / 1000) + "s 上限";
+        EventLog.INSTANCE.info("BLE_KEEPWARM", "保温开始：一轮 = 换号 + 唤醒 → 每 "
+                + (KEEPWARM_TICK_MS / 1000) + "s 只读不催 → 拿到有效车况或满 "
+                + (KEEPWARM_CYCLE_MAX_MS / 1000) + "s｜轮间地板 "
+                + ConfigStore.INSTANCE.getPollCycleMinMs() + "ms｜不判门、不下发、不刷新基线｜"
+                + "命中/基线被消费/" + (KEEPWARM_MAX_MS / 1000) + "s 即停");
+        while (true) {
+            long now = System.currentTimeMillis();
+            if (now >= deadline) break;
+            // 三个「交给开窗轮询」的出口，每 tick 都查一次（与 StatusPoller 同款双保险）
+            if (sUsed) {
+                stop = "基线已被消费（解锁已放行），交给开窗轮询";
+                break;
+            }
+            if (BleHitDetector.INSTANCE.currentState() != BleHitDetector.State.IDLE) {
+                stop = "已命中/已解锁，交给开窗轮询";
+                break;
+            }
+            if (WindowManager.INSTANCE.isWindowOpen(now)) {
+                stop = "窗口已开，交给开窗轮询";
+                break;
+            }
+
+            // ---- 是否开新一轮：本轮结束（0，已拿到有效车况）或满单轮上限 ----
+            boolean roundOver = roundStart <= 0L || now - roundStart >= KEEPWARM_CYCLE_MAX_MS;
+            // 轮间地板从**上一次真实触发**算（`docs/93` F3 的同一教训）：本轮起点在唤醒之前，
+            // 而换号地板从 trigger 之后算，两者差一个唤醒 HTTP。若拿「上一轮起点」当基准，
+            // 间隔正好 2.5 s 时这一轮的 trigger 会被地板挡回（`Failed("trigger")`），
+            // 接着整轮 10 s 只读空号 —— 18:56 那窗的「第 1 轮无帧」就是这类。
+            long lastTriggerAt = WatchRequest.INSTANCE.lastTriggerAtMs();
+            long sinceTrigger = lastTriggerAt <= 0L ? Long.MAX_VALUE : now - lastTriggerAt;
+            boolean roundStartedNow = false;
+            if (roundOver && sinceTrigger >= ConfigStore.INSTANCE.getPollCycleMinMs()) {
+                // 换号 → 唤醒 → 本轮第一次读（那一读才真正发 trigger，与开窗侧同序）
+                WatchRequest.INSTANCE.resetRtSession();
+                roundStart = now;
+                rounds++;
+                readsThisRound = 0;
+                roundStartedNow = true;
+                // force：跳过 3 s 去重地板（本轮与上轮正好隔一个地板），与开窗期「每轮一发」同款
+                WakeGate.INSTANCE.awake(cred, "保温第 " + rounds + " 轮（换新号后）", true);
+                EventLog.INSTANCE.debug("BLE_KEEPWARM",
+                        "第 " + rounds + " 轮开始：已换新号 + 已唤醒（本轮只读不催）");
+            }
+
+            // ---- 读一次（只读不催；只有本轮第一读允许换号/触发）----
+            // 本轮已结束但轮间地板还没到点 ⇒ 这个 tick 什么都不做（不留 HTTP），
+            // 否则会在同一个号上反复读到同一份帧、并把「第 N 轮结束」重复刷进日志。
+            if (roundStart <= 0L) {
+                if (!sleepToNextTick(now)) {
+                    stop = "被中断";
+                    break;
+                }
+                continue;
+            }
+            readsThisRound++;
+            FetchOutcome o = null;
+            try {
+                o = WatchRequest.INSTANCE.pollStatus(cred, KEEPWARM_READ_BUDGET_MS, 1, 800L,
+                        false, roundStartedNow);
+            } catch (Throwable t) {
+                // 单次失败不影响节拍，下一 tick 再来
+            }
+            boolean usable = false;
+            if (o instanceof FetchOutcome.Frame) {
+                StatusFrame f = ((FetchOutcome.Frame) o).getFrame();
+                long age = f.getTimeSec() > 0L
+                        ? System.currentTimeMillis() / 1000L - f.getTimeSec() : -1L;
+                // 「有效车况」与开窗侧同口径：有时间戳 + 门/锁都不缺（**不看帧龄**）
+                usable = f.getTimeSec() > 0L
+                        && f.getLeftFrontDoor() != null && f.getDoorLockFL() != null;
+                if (usable && age >= 0L && age <= KEEPWARM_FRESH_SEC) fresh++;
+                EventLog.INSTANCE.debug("BLE_KEEPWARM", "第 " + rounds + " 轮 读#"
+                        + readsThisRound + "：time=" + f.getTimeSec() + " age=" + age + "s 门="
+                        + str(f.getLeftFrontDoor()) + " 锁=" + str(f.getDoorLockFL())
+                        + (usable ? " ⇒ 有效" : " ⇒ 无效（字段不全）"));
+            } else {
+                EventLog.INSTANCE.debug("BLE_KEEPWARM", "第 " + rounds + " 轮 读#"
+                        + readsThisRound + "：" + (isTriggerMiss(o)
+                                ? "空档 tick（换号未到地板）" : "无帧（" + stageOf(o) + "）"));
+            }
+            // 拿到有效车况 ⇒ 本轮结束，等轮间地板到点再换号（基线**不刷新**，用户口径）
+            if (usable) {
+                EventLog.INSTANCE.debug("BLE_KEEPWARM", "第 " + rounds + " 轮结束（用时 "
+                        + (System.currentTimeMillis() - roundStart) + "ms，读 " + readsThisRound
+                        + " 次）→ 下一轮换号 + 唤醒");
+                roundStart = 0L;
+            }
+
+            // ---- 对齐到下一个 1 s tick（自排程：读耗时只吃自己那一格，docs/96）----
+            if (!sleepToNextTick(now)) {
+                stop = "被中断";
+                break;
+            }
+        }
+        EventLog.INSTANCE.info("BLE_KEEPWARM", "保温结束（" + stop + "）：共 " + rounds
+                + " 轮，其中 age≤" + KEEPWARM_FRESH_SEC + "s 的新鲜帧 " + fresh
+                + " 个｜用时 " + (System.currentTimeMillis() - t0) + "ms");
+    }
+
+    /**
+     * 睡到「本 tick 起点 + 1 s」。自排程对齐（与 `StatusPoller` 的
+     * `delay = max(0, 起点+1000−现在)` 同款）：一次读的耗时只吃掉自己那一格，
+     * 不会像 `sleep(1000)` 那样把耗时累加进节拍（`docs/96` 实测 1 s 漂成 1.78 s）。
+     *
+     * @return false = 线程被中断（调用方应退出保温）
+     */
+    private static boolean sleepToNextTick(long tickStart) {
+        long wait = (tickStart + KEEPWARM_TICK_MS) - System.currentTimeMillis();
+        if (wait <= 0L) return true;
+        try {
+            Thread.sleep(wait);
+            return true;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return false;
+        }
+    }
+
+    /** 空档 tick（换号被地板挡回）：这类 `Failed("trigger"/"noTrigger")` 不是故障。 */
+    private static boolean isTriggerMiss(FetchOutcome o) {
+        return o instanceof FetchOutcome.Failed
+                && ("trigger".equals(((FetchOutcome.Failed) o).getStage())
+                    || "noTrigger".equals(((FetchOutcome.Failed) o).getStage()));
+    }
+
+    /** 取帧结论 → 一行可读的阶段名（只用于日志）。 */
+    private static String stageOf(FetchOutcome o) {
+        if (o == null) return "exception";
+        if (o instanceof FetchOutcome.NoData) return "noData/" + ((FetchOutcome.NoData) o).getCode();
+        if (o instanceof FetchOutcome.Rejected) return "rejected/" + ((FetchOutcome.Rejected) o).getCode();
+        if (o instanceof FetchOutcome.Failed) return "failed/" + ((FetchOutcome.Failed) o).getStage();
+        return "unknown";
+    }
+
+    private static String str(Integer v) {
+        return v == null ? "null" : String.valueOf(v);
     }
 
     /** 写基线（**新的一帧覆盖旧的，并把"已消费"复位**）。 */

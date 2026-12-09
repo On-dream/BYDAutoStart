@@ -114,7 +114,19 @@ object WindowManager {
         private set
     @Volatile var freshDoorFrames = 0
         private set
+    /**
+     * `framesThisWindow` 里**门值不可用**（超龄）的那部分。
+     *
+     * 2026-12-09（5.1.16）口径修正：它**只**统计「收到了一帧车况、但门值超龄」。
+     * 以前 `time=0` 空壳帧、`age>1天` 的坏帧、`NoData`、`Rejected` 也走同一个
+     * `onStaleFrame()` 自增（`docs/98` D / `docs/103` ②），于是关窗汇总会出现
+     * 「共读 12 次：门值可用 2、超龄 14」这种自相矛盾的数（2+14≠12）。那些"没收到帧"
+     * 的 tick 现在走 [onUnusableTick]，单独记为 [noFrameTicks]。
+     */
     @Volatile var staleDoorFrames = 0
+        private set
+    /** 本窗「没拿到可用车况」的 tick 数：空壳帧 / 坏时间戳 / 无数据 / 云端拒绝。 */
+    @Volatile var noFrameTicks = 0
         private set
 
     // ---- 帧内容指纹（2026-12-05 11:13 排查用，只影响日志）----
@@ -254,6 +266,7 @@ object WindowManager {
         framesThisWindow = 0
         freshDoorFrames = 0
         staleDoorFrames = 0
+        noFrameTicks = 0
         resetFp()
         // 宽限期从开窗起算：刚开窗的前 10 s 拿到「暂无数据」不算陈旧（见 lastFreshAt 注释）
         lastFreshAt = now
@@ -333,6 +346,7 @@ object WindowManager {
         val frames = framesThisWindow
         val freshN = freshDoorFrames
         val staleN = staleDoorFrames
+        val noFrameN = noFrameTicks
         val silentMs = (System.currentTimeMillis() - lastFreshAt).coerceAtLeast(0L)
         // 内容指纹（须在 resetFp 之前读）
         val timeVariants = seenTimes.size
@@ -355,6 +369,7 @@ object WindowManager {
         framesThisWindow = 0
         freshDoorFrames = 0
         staleDoorFrames = 0
+        noFrameTicks = 0
         resetFp()
         windowSource = ""
         this.wakeCadenceMs = 0L
@@ -373,7 +388,8 @@ object WindowManager {
                 "WINDOW_STATS",
                 // 「次数」不是「份数」：TTL=2 s 后每个串号会被 tick 读到两次（第二次是
                 // 1.5 s 节流内的同快照回放），所以后面才要单列「不同时间戳/内容变体」。
-                "本窗共读 $frames 次（含同快照回放）：门值可用 $freshN 次、超龄 $staleN 次；" +
+                "本窗共收到车况 $frames 份（含同快照回放）：门值可用 $freshN 份、门值超龄 $staleN 份" +
+                    "（合计 $frames 份）；另有 $noFrameN 个 tick 没拿到车况（空壳/坏时间戳/无数据/被拒）；" +
                     "最后一次可用门值 ${silentMs / 1000}s 前；" +
                     "不同时间戳 $timeVariants 个、内容变体 $contentVariants 种、" +
                     "最长连续同内容 $maxRepeat 帧；快照最大空档 ${maxGapMs / 1000}s" +
@@ -388,7 +404,8 @@ object WindowManager {
                 EventLog.info("WINDOW_SNAPS", "快照时间点（末 12 份）：$tl")
             }
         } else {
-            EventLog.info("WINDOW_STATS", "本窗一帧车况都没取到（取帧侧问题或车端全程沉默）")
+            EventLog.info("WINDOW_STATS", "本窗一帧车况都没取到（取帧侧问题或车端全程沉默；"
+                + "没拿到车况的 tick $noFrameN 个）")
         }
         // 2026-11-25 实车：BLE 触发的那次解锁「云端受理但车端没执行」，
         // 窗口 10 s 内当然等不到开门，日志里只有一句 GATE_SKIP「门未开」，
@@ -485,9 +502,23 @@ object WindowManager {
         if (fl == 1) sawUnlockedInWindow = true
     }
 
+    /** 收到一帧车况、但**门值超龄不可用**（`freshN + staleN == frames` 由它保证）。 */
     fun onStaleFrame() {
         staleStreak++
         staleDoorFrames++
+    }
+
+    /**
+     * 这个 tick **没拿到可用车况**：`time=0` 空壳 / `age>1天` 坏时间戳 / `NoData` / `Rejected`。
+     *
+     * 2026-12-09（5.1.16）从 [onStaleFrame] 拆出来：这些 tick 根本没有帧进 [framesThisWindow]，
+     * 却一直往 [staleDoorFrames] 里加，于是关窗汇总会出现「共读 12 次：可用 2、超龄 14」
+     * 这种 2+14≠12 的矛盾数（`docs/98` D、`docs/103` ②）。`staleStreak` 照旧自增 ——
+     * 它管的是 `age>1天` 那条 WARN 的限流，语义不变。
+     */
+    fun onUnusableTick() {
+        staleStreak++
+        noFrameTicks++
     }
 
     fun onFreshFrame() {

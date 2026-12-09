@@ -61,9 +61,24 @@ object StatusPoller {
 
         /**
          * 同一次取帧，但带「为什么没有」（M1 窗口用；默认实现退化为 [fetch]）。
+         *
+         * @param allowTrigger 是否允许换号（2026-12-09 / F2）。周期制里只有「开新一轮的那个
+         *   tick」传 true，其余 tick 一律 false = 只读不催（见 `StatusPoller.tick`）。
          */
-        fun poll(cred: Credential?, budgetMs: Long = 0L): FetchOutcome =
+        fun poll(
+            cred: Credential?,
+            budgetMs: Long = 0L,
+            allowTrigger: Boolean = true,
+        ): FetchOutcome =
             fetch(cred, budgetMs)?.let { FetchOutcome.Frame(it) } ?: FetchOutcome.Failed("unknown")
+
+        /**
+         * 本进程最近一次**成功触发**（`vehicleRealTimeRequest` 拿到新号）的时刻（ms）；0 = 无会话。
+         *
+         * 2026-12-09（5.1.11 / F3）：两轮间隔从这里起算，不再用「本轮起点」——
+         * 起点记在唤醒之前、触发发生在唤醒之后，差一个唤醒 HTTP，会被换号地板挡回。
+         */
+        fun lastTriggerAtMs(): Long = 0L
 
         /** remoteAwakeRequest（G-4/A7）。默认 = 无此能力。 */
         fun awake(cred: Credential?): Boolean = false
@@ -75,6 +90,15 @@ object StatusPoller {
     @Volatile var source: StatusSource? = null
 
     @Volatile private var future: ScheduledFuture<*>? = null
+
+    /**
+     * 轮询链是否在跑（2026-12-09，5.1.13）。
+     *
+     * 自排程下 `future` 每个 tick 都会换成新的一次性任务，中间存在「已完成」的空窗 ⇒
+     * 不能再拿 `future?.isDone == false` 判重（否则 `WindowManager.onUnlock` 的顺延自愈
+     * 会开出第二条链）。
+     */
+    @Volatile private var running = false
 
     /**
      * 低于这个剩余预算就不再取帧，直接收窗。
@@ -110,27 +134,39 @@ object StatusPoller {
      */
     @Volatile private var cycleStartAt = 0L
 
-    /** 上一轮起始时刻（只用于 [BridgeContract.POLL_CYCLE_MIN_MS] 起始地板）。 */
-    @Volatile private var lastCycleStartAt = 0L
-
     /** 本窗第几轮（只进日志，便于按轮复盘）。 */
     @Volatile private var cycleNo = 0
 
+    /** 「旧帧不能结束本轮」这条日志的去重锚（按帧 time，避免每 tick 刷一条）。 */
+    @Volatile private var headSkipLoggedTime = 0L
+
     /**
-     * 「这一轮拿到有效车况了吗」（2026-12-08 用户口径）。
+     * 「这一轮拿到有效车况了吗」（2026-12-08 用户口径；2026-12-09 加时间下限）。
      *
-     * 判据 = `time>0` **且** 门/锁值不是 `null` —— 即云端确实有一份属于这辆车的、带全套
-     * 字段的记录，而不是 `time=0` 的空壳帧（空壳里门/锁都是 0/null，用它结束一轮等于空转）。
+     * 判据 = `time>0` **且** 门/锁值不是 `null` **且** `time ≥ 窗口开启 −
+     * [BridgeContract.ROUND_FRAME_SKEW_SEC]`。
      *
-     * ⚠️ **不要求新鲜**（用户明确口径）。所以云端回放冻结快照时它同样成立 ——
-     * 这正是两轮之间必须有 [BridgeContract.POLL_CYCLE_MIN_MS] 地板的原因。
+     * 【第三条为什么必须有（F1，5.1.11）】窗口刚开时车还在深睡，云端手里只有睡着前的旧快照，
+     * 而它字段齐全（门=0、锁=2）⇒ 按前两条就算「有效」⇒ 本轮当场结束。2026-12-09 07:24 实测：
+     * 窗口 +0.4 s 读到 `age=1146 s` 的旧帧，本轮 0.4 s 收工，接下来 3 s 空转 + 到期再换一次号，
+     * 把第一发唤醒刚启动的采样作废 —— 窗口头白烧 3~4 s，采样密度掉到 5 s/份。
+     *
+     * 加下限后旧帧不成立 ⇒ 本轮不结束 ⇒ 同一个 serial 连读到「本窗产出的」那份采样。
+     * ⚠ 这条只管「本轮何时结束」，**不参与 Gate**：超龄帧的 `0→1` 边沿照旧采信。
      */
-    private fun isUsableFrame(f: StatusFrame): Boolean =
-        f.timeSec > 0L && f.leftFrontDoor != null && f.doorLockFL != null
+    private fun isUsableFrame(f: StatusFrame): Boolean {
+        if (f.timeSec <= 0L || f.leftFrontDoor == null || f.doorLockFL == null) return false
+        val floorSec = WindowManager.windowStartTs / 1000 -
+            BridgeContract.ROUND_FRAME_SKEW_SEC
+        return f.timeSec >= floorSec
+    }
 
     @Synchronized
     fun start() {
-        if (future != null && future?.isDone == false) return
+        // ★ 5.1.13：改用 `running` 判重，不再看「future 是否完成」。
+        // 自排程下 `future` 每个 tick 都换成新的一次性任务，中间存在「已完成」的空窗，
+        // 拿它判重会让 `WindowManager.onUnlock` 的顺延自愈再开**第二条链**。
+        if (running) return
         if (source == null) {
             EventLog.error("POLL", "StatusSource 未注入（WatchRequest 未就绪）")
             return
@@ -138,17 +174,22 @@ object StatusPoller {
         // tick = 轮内读节拍，**固定 1 s**（2026-12-08 5.1.10）。
         //
         // 以前这里读 `ConfigStore.pollIntervalMs`（当时语义 = tick）。现在那个值改指
-        // 「两轮最小间隔」（滑块 3/4/5 s），若继续拿它当 tick，轮内就只剩 1 次读 ——
+        // 「两轮最小间隔」（滑块 2.5/3.5/4.5 s），若继续拿它当 tick，轮内就只剩 1 次读 ——
         // 而车端「唤醒 → 新帧」实测要 2 000 ms（`docs/90` §8），等于每轮必然撞 10 s 上限。
         // 1 s 同时是 `vehicleRealTimeResult` 的服务端节流下限（[BridgeContract.RT_POLL_GAP_MS]）。
-        val interval = BridgeContract.RT_POLL_GAP_MS
+        //
+        // ★ 5.1.13：改**自排程**（`scheduleOnce` + 按起点对齐），不再用
+        // `scheduleWithFixedDelay` —— 后者的 1 s 从「上一次跑完」算起，加上每次取帧
+        // 0.5~2 s，真实周期漂到 1.78 s，把「轮间隔」的地板量化成 4 s（`docs/96`）。
         cycleStartAt = 0L
-        lastCycleStartAt = 0L
         cycleNo = 0
-        future = NetExecutor.scheduleWithDelay({ tick() }, 0, interval)
+        headSkipLoggedTime = 0L
+        running = true
+        scheduleNext(0L)
         EventLog.debug(
             "POLL",
-            "轮询启动：tick=${interval}ms，每轮间隔=${ConfigStore.pollCycleMinMs}ms"
+            "轮询启动：tick=${BridgeContract.RT_POLL_GAP_MS}ms（自排程、按起点对齐），"
+                + "每轮间隔=${ConfigStore.pollCycleMinMs}ms"
                 + "（周期制：每轮换号+唤醒一次，"
                 + "满 ${BridgeContract.POLL_CYCLE_MAX_MS / 1000}s 或拿到有效车况即开下一轮）",
         )
@@ -156,6 +197,7 @@ object StatusPoller {
 
     @Synchronized
     fun stop() {
+        running = false
         try {
             future?.cancel(false)
         } catch (_: Throwable) {
@@ -163,8 +205,8 @@ object StatusPoller {
             future = null
             // 周期状态随窗口一起清零：下一个窗口必须从「第 1 轮」重新开始
             cycleStartAt = 0L
-            lastCycleStartAt = 0L
             cycleNo = 0
+            headSkipLoggedTime = 0L
         }
         // 关窗即清取帧会话：下一个窗口必须从新触发开始，不能复用上一个窗口的结论
         try {
@@ -173,9 +215,46 @@ object StatusPoller {
         }
     }
 
+    /**
+     * 排下一次 tick（2026-12-09，5.1.13）。
+     *
+     * `tick()` 末尾用 `delay = max(0, 起点 + 1000 − 现在)` 调它 —— 取帧耗时只吃掉自己那一格，
+     * 不再像 `scheduleWithFixedDelay` 那样「等跑完再等 1 s」（实测漂到 1.78 s/次，`docs/96`）。
+     *
+     * `@Synchronized` 与 [stop] 同一把锁：关窗那一刻若正巧在排下一格，
+     * 「检查 running → 排程」会被串行化，不会排出「窗口已关还在跑」的孤儿 tick。
+     */
+    @Synchronized
+    private fun scheduleNext(delayMs: Long) {
+        if (!running) return
+        val f = NetExecutor.scheduleOnce({ tick() }, delayMs)
+        future = f
+        if (f == null) {
+            // 线程池已关（关窗竞态）：停掉链，避免「窗口已关还在跑」
+            running = false
+            EventLog.debug("POLL", "排下一次 tick 失败（线程池已关），轮询链终止")
+        }
+    }
+
     private fun tick() {
+        val tickStart = System.currentTimeMillis()
         try {
-            val now = System.currentTimeMillis()
+            tickBody(tickStart)
+        } catch (t: Throwable) {
+            EventLog.warn("POLL_ERR", "轮询内部异常：${t.javaClass.simpleName}")
+        } finally {
+            // 对齐 1 s 网格：本 tick 的取帧耗时只影响它自己那一格
+            if (running) {
+                scheduleNext(
+                    tickStart + BridgeContract.RT_POLL_GAP_MS - System.currentTimeMillis(),
+                )
+            }
+        }
+    }
+
+    /** 单个 tick 的主体（原 `tick()` 的整段逻辑，口径一字未改）。 */
+    private fun tickBody(now: Long) {
+        run {
             if (!WindowManager.isWindowOpen(now)) {
                 // 60 s 窗口到期：走统一关窗（清内存态 + 释放线程池 + WINDOW_CLOSE 日志）
                 WindowManager.closeWindow("超时")
@@ -223,18 +302,31 @@ object StatusPoller {
             // 门=0、锁=2 全部非 null）⇒ 1~2 s 就结束一轮 ⇒ 换号/唤醒打成风暴，
             // 而「换号快于车机上传窗口」正是 5.0.26 失败的成因（`docs/68`）。
             // 下限 3 s 同时保证「轮间隔 > 换号地板(2.5 s) + 唤醒耗时」。
+            // （5.1.11 起 `isUsableFrame` 加了「不早于本窗」的下限，只挡住**跨窗**的旧快照；
+            //   本窗内的冻结快照仍能结束本轮 —— 所以这道地板不能省。）
             //
             // 停止条件只剩两条：① 已命中并下发（马上要上电了）② 夜间未开「夜间可用」。
+            //
+            // ★ 2026-12-09（5.1.11 / F2）：**只有开新一轮的这个 tick 允许换号**，
+            //   其余 tick 一律「只读不催」（`allowTrigger = false`）。见下面 `poll` 的调用。
+            var roundStartedNow = false
             if (!WindowManager.alreadySent && !BleConfig.nightBlocked()) {
                 val needNewCycle = cycleStartAt <= 0L ||
                     (now - cycleStartAt >= BridgeContract.POLL_CYCLE_MAX_MS)
-                val sinceLastStart =
-                    if (lastCycleStartAt <= 0L) Long.MAX_VALUE else now - lastCycleStartAt
-                if (needNewCycle && sinceLastStart >= ConfigStore.pollCycleMinMs) {
+                // ★ F3：地板从「上一次**成功触发**」算，不从「本轮起点」算。
+                //
+                // 轮起点记在唤醒**之前**，触发发生在唤醒**之后**，中间隔着 0.2~1.5 s 的
+                // `remoteAwakeRequest`。用起点算的话，MIN（3 s）与换号地板（2.5 s）之间
+                // 那 0.5 s 余量会被唤醒耗时吃掉 ⇒ 落点被地板挡回 ⇒ 那一轮唤醒白打、一帧没取
+                // （`Failed stage=trigger`，07:24:38 那种）。
+                val sinceLastTrigger = src.lastTriggerAtMs().let {
+                    if (it <= 0L) Long.MAX_VALUE else now - it
+                }
+                if (needNewCycle && sinceLastTrigger >= ConfigStore.pollCycleMinMs) {
                     // 换号放在唤醒之前：新号必须绑「唤醒之后」的采样（docs/87 的教训）
                     src.reset()
                     cycleStartAt = now
-                    lastCycleStartAt = now
+                    roundStartedNow = true
                     cycleNo++
                     val woke = WakeGate.awake(cred, "第 $cycleNo 轮（换新号后）", force = true)
                     if (woke) WindowManager.markAwakeCalled()
@@ -246,12 +338,11 @@ object StatusPoller {
                     )
                 }
             }
-            when (val o = src.poll(cred, budget)) {
+            when (val o = src.poll(cred, budget, allowTrigger = roundStartedNow)) {
                 is FetchOutcome.Frame -> {
                     onFrame(cred, o.frame, now)
                     // 拿到有效车况 ⇒ 本轮结束，下一 tick 开新一轮（换号 + 唤醒）。
-                    // 「有效」= time>0 且门/锁值非 null（用户口径，**不要求新鲜**）——
-                    // 空壳帧（time=0）不算，否则云端一沉默就会空转到 10 s 上限。
+                    // 「有效」= time>0 且门/锁值非 null **且不早于本窗**（F1，见 isUsableFrame）
                     if (cycleStartAt > 0L && isUsableFrame(o.frame)) {
                         cycleStartAt = 0L
                         EventLog.debug(
@@ -259,6 +350,19 @@ object StatusPoller {
                             "第 $cycleNo 轮结束：已拿到有效车况（time=${o.frame.timeSec}，"
                                 + "门=${o.frame.leftFrontDoor}，锁=${o.frame.doorLockFL}）"
                                 + "，下一 tick 开新一轮",
+                        )
+                    } else if (cycleStartAt > 0L && o.frame.timeSec > 0L &&
+                        o.frame.leftFrontDoor != null && o.frame.doorLockFL != null &&
+                        headSkipLoggedTime != o.frame.timeSec
+                    ) {
+                        // F1 的观测点：字段齐全但早于本窗 ⇒ 上一窗/休眠前的快照，不能结束本轮。
+                        // 去重按帧 time：同一份旧帧连读 3~4 次只记一条。
+                        headSkipLoggedTime = o.frame.timeSec
+                        EventLog.debug(
+                            "POLL",
+                            "第 $cycleNo 轮：这份快照早于本窗开启"
+                                + "（time=${o.frame.timeSec} < 本窗 ${WindowManager.windowStartTs / 1000}"
+                                + "−${BridgeContract.ROUND_FRAME_SKEW_SEC}s）⇒ 不结束本轮，继续连读",
                         )
                     }
                 }
@@ -271,11 +375,19 @@ object StatusPoller {
                 // 落点差几十毫秒就会踩到地板）。挂在 `NET_TIMEOUT` 的 WARN 上会和真正的
                 // 网络故障混在一起，排查时极易被误读成「网络超时导致没取到车况」。
                 // 真正的网络/HTTP/解密故障仍走 WARN。
+                //
+                // ★ 2026-12-09（F2）新增 `noTrigger`：轮间空档不许换号、手里又没号
+                // （极少：TTL 到点）。同样不是故障，安静跳过。
                 is FetchOutcome.Failed -> if (o.stage == "trigger") {
                     EventLog.debug(
                         "RT_SESSION",
                         "本轮换号被地板挡下（距上次触发不足 "
                             + "${BridgeContract.RT_TRIGGER_MIN_GAP_MS}ms），本 tick 不取帧",
+                    )
+                } else if (o.stage == "noTrigger") {
+                    EventLog.debug(
+                        "RT_SESSION",
+                        "轮间空档：不换号且手里无可用号，本 tick 不取帧（等下一轮）",
                     )
                 } else {
                     EventLog.warn(
@@ -284,8 +396,6 @@ object StatusPoller {
                     )
                 }
             }
-        } catch (t: Throwable) {
-            EventLog.warn("POLL_ERR", "轮询内部异常：${t.javaClass.simpleName}")
         }
     }
 
@@ -300,8 +410,22 @@ object StatusPoller {
         //
         // 唯一的整帧丢弃：**时间戳本身不可信** —— `timeSec<=0`（服务端没给 time，
         // rtResult 现在置 0）或 age > 1 天。这类不是旧数据，是没有时间锚点的数据。
-        if (frame.timeSec <= 0L || age > BridgeContract.FRAME_GARBAGE_AGE_SEC) {
-            WindowManager.onStaleFrame()
+        // ★ 2026-12-09（5.1.12）：`time=0` 的空壳帧与「时间戳异常」**拆成两条日志**。
+        //
+        // 空壳 = 新号刚建立、车机还在「采数 → 加密 → 上传」，没有任何字段可信，属**预期现象**
+        // （周期制下每轮第一次读几乎必然命中）。旧写法把它和「时钟坏了」混在一条 WARN 里，
+        // 还会打出 `age=1796784000s` 这种天文数字 —— age 是 `now − 0` 算出来的，
+        // 排查时极容易被误读成时钟故障（2026-12-09 10:39 那窗每轮 1 条，共 5 条，`docs/94` §5）。
+        // 复核侧早就是这个口径（`车况无时间戳（time=0，车机未上报）→ 不采信`），这里对齐。
+        if (frame.timeSec <= 0L) {
+            // 5.1.16：没拿到可用车况 ⇒ 记 noFrameTicks（不再混进门值超龄计数）
+            WindowManager.onUnusableTick()
+            EventLog.debug("STATUS", "车况无时间戳（time=0，车机未上报）→ 整帧丢弃，本 tick 不判定")
+            maybeAwake(cred, "暂无车况（time=0）")
+            return
+        }
+        if (age > BridgeContract.FRAME_GARBAGE_AGE_SEC) {
+            WindowManager.onUnusableTick()
             // 限流：车沉默时这类帧每 2 s 一条，全落 WARN 会把 256 KB 日志刷满（12-04 已有先例）
             val n = WindowManager.staleStreak
             if (n <= 3 || n % 15 == 0) {
@@ -431,13 +555,13 @@ object StatusPoller {
         // 宽限期用完仍无数据：进入自愈节奏（唤醒 + 计陈旧），但**不再据此关窗**
         EventLog.debug("STATUS", "暂无车况数据（$detail）；已 ${silentMs / 1000}s 没有可用门值")
         maybeAwake(cred, "连续 ${silentMs / 1000}s 无新鲜车况")
-        WindowManager.onStaleFrame()
+        WindowManager.onUnusableTick()
     }
 
     /** 云端明确拒绝（224/2）：本 tick 停手，计陈旧（**不关窗**，等窗口自然到期）。 */
     private fun onRejected(code: String) {
         EventLog.warn("STATUS", "云端拒绝车况请求（code=$code，网络繁忙/频次），本 tick 停止追问")
-        WindowManager.onStaleFrame()
+        WindowManager.onUnusableTick()
     }
 
     /**

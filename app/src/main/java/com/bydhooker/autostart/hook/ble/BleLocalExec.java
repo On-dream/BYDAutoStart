@@ -1085,7 +1085,10 @@ public final class BleLocalExec {
         int speedVerdict = BleStatusCache.baselineVerdict();
         final boolean fromBaseline = speedVerdict != BleStatusCache.SPEED_UNKNOWN;
         if (!fromBaseline) {
-            EventLog.INSTANCE.info("BLE_SPEED_CHECK", "命中时无可用基线 → 唤醒后等一帧判车速");
+            EventLog.INSTANCE.info("BLE_SPEED_CHECK", "命中时无可用基线 → 唤醒后等一帧判车速"
+                    // 累计预热调用 0 次 ⇒ 本次接近期间连一帧「rssi < enter」都没收到（人快速走近、
+                    // 首帧即达标），预热分支压根没进 —— 与「调了但被早退」是两回事（docs/103）。
+                    + "｜累计预热调用 " + BleStatusCache.prewarmCalls() + " 次");
             speedVerdict = BleStatusCache.wakeAndAwait(
                     cred, BridgeContract.WAKE_AWAIT_MS, "解锁前");
         }
@@ -1095,9 +1098,14 @@ public final class BleLocalExec {
                             + " km/h）→ 本次不解锁（基线未消费，留给下一次）");
             return;
         }
+        // ★ 2026-12-09（5.1.16）：「唤醒后取到新帧」是**错文案** —— `accept()` 只看字段齐不齐，
+        // 从不看帧龄，实到的那份可能是几分钟前的旧快照（18:23 窗就是 age=144 s，`docs/103` ①）。
+        // 改成直接打真实帧龄，排查时不用再反推。
+        long vTimeSec = BleStatusCache.lastTimeSec();
+        long vAge = vTimeSec > 0 ? System.currentTimeMillis() / 1000L - vTimeSec : -1L;
         EventLog.INSTANCE.info("BLE_SPEED_CHECK", speedVerdict == BleStatusCache.SPEED_STILL
-                ? (fromBaseline ? "静止（用预热基线，零延迟）→ 继续解锁"
-                                : "静止（唤醒后取到新帧）→ 继续解锁")
+                ? (fromBaseline ? "静止（用预热基线，帧龄 " + vAge + "s，零延迟）→ 继续解锁"
+                                : "静止（唤醒后取到一帧，帧龄 " + vAge + "s）→ 继续解锁")
                 : "速度未知（12 s 内没取到可用车况）→ 按用户口径放行");
 
         // ⓪b 解锁校验车况（2026-12-07 用户要求：「优化解锁体验」下面的开关）
@@ -1195,9 +1203,10 @@ public final class BleLocalExec {
                 EventLog.INSTANCE.info("BLE_POWER", "按「解锁上电」立即上电（M2）");
                 M2Runner.INSTANCE.onUnlock(event);
             } else {
+                // 2026-12-09（5.1.12）：文案修正 —— 5 s 固定节拍在 5.1.6 就删了，
+                // 现在是「一轮 = 换号 + 一发唤醒」，轮间隔由设置页「轮询间隔」决定。
                 EventLog.INSTANCE.info("BLE_POWER", "按「开门上电」开窗等待拉门（M1，"
-                        + "开窗期每 " + (BridgeContract.WAKE_CADENCE_PERIOD_MS / 1000)
-                        + "s 打一发唤醒）");
+                        + "每轮换号 + 一发唤醒，轮间隔见设置页「轮询间隔」）");
                 // 2026-12-08 用户拍板：四条链（App / NFC / 三击 / BLE）的开门上电统一带唤醒节拍，
                 // 旧口径「只有 BLE 带」已作废 —— 见 `WindowManager.onUnlock` 的 wakeCadenceMs 注释。
                 // 这里保留显式传参，是为了让 BLE 这条链的调用点自解释。

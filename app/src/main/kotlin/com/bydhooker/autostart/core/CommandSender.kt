@@ -289,7 +289,6 @@ object CommandSender {
         var cycleNo = 0
         var readInCycle = 0
         var cycleStartAt = 0L
-        var lastCycleStartAt = 0L
         while (true) {
             val now = System.currentTimeMillis()
             val remain = BridgeContract.DEF_VERIFY_TIMEOUT_MS_M2 - (now - startTs)
@@ -298,13 +297,17 @@ object CommandSender {
             // ① 开新一轮：换新号 → 再唤醒（顺序不能反，`docs/87`）
             val cycleOver = cycleStartAt <= 0L ||
                 now - cycleStartAt >= BridgeContract.POLL_CYCLE_MAX_MS
-            val sinceLastStart =
-                if (lastCycleStartAt <= 0L) Long.MAX_VALUE else now - lastCycleStartAt
-            if (cycleOver && sinceLastStart >= ConfigStore.pollCycleMinMs) {
+            // ★ 2026-12-09（5.1.11 / F3）：地板从「上一次**成功触发**」算，不从本轮起点算
+            // （起点记在唤醒之前、触发在唤醒之后，差一个唤醒 HTTP ⇒ 会被 2.5 s 换号地板挡回）。
+            val sinceLastTrigger = WatchRequest.lastTriggerAtMs().let {
+                if (it <= 0L) Long.MAX_VALUE else now - it
+            }
+            var roundStartedNow = false
+            if (cycleOver && sinceLastTrigger >= ConfigStore.pollCycleMinMs) {
                 // 命令已经改变了车辆状态，旧号绑的是命令前的采样 —— 必须换新号（`docs/81`）
                 WatchRequest.resetRtSession()
                 cycleStartAt = now
-                lastCycleStartAt = now
+                roundStartedNow = true
                 cycleNo++
                 readInCycle = 0
                 val woke = WakeGate.awake(cred, "上电复核第 $cycleNo 轮（换新号后）", force = true)
@@ -328,6 +331,8 @@ object CommandSender {
                     cred,
                     budgetMs = minOf(remain.toLong(), MAX_VERIFY_FETCH_MS),
                     maxTries = 2,
+                    // ★ 5.1.11 / F2：只有开新一轮的这次读允许换号，轮内其余读只读不催。
+                    allowTrigger = roundStartedNow,
                 )
             } catch (_: Throwable) {
                 FetchOutcome.Failed("exception")
@@ -361,6 +366,12 @@ object CommandSender {
                         EventLog.debug(
                             "VERIFY",
                             "第 $cycleNo 轮空档 tick：换号未到地板（${outcome.stage}），本 tick 不取帧",
+                        )
+                    } else if (outcome.stage == "noTrigger") {
+                        // F2（5.1.11）：轮内不许换号、手里又没号（极少）。等下一轮，不是故障。
+                        EventLog.debug(
+                            "VERIFY",
+                            "第 $cycleNo 轮空档 tick：不换号且无可用号（${outcome.stage}），本 tick 不取帧",
                         )
                     } else {
                         EventLog.debug(

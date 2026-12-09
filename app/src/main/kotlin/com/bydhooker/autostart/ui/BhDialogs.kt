@@ -4,10 +4,17 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import com.bydhooker.autostart.data.LogCleaner
+import com.bydhooker.autostart.data.LogRefresher
 import com.bydhooker.autostart.data.XposedServiceGate
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import top.yukonga.miuix.kmp.blur.Backdrop
 import top.yukonga.miuix.kmp.glass.GlassDialog
 import top.yukonga.miuix.kmp.glass.GlassDialogButton
@@ -138,15 +145,57 @@ fun ClearCredentialDialog() {
     )
 }
 
-/** 清空事件日志二次确认（`18` §7.4 E-8 逐字；架构 A 下按钮禁用，弹窗保留给 T05）。 */
+/**
+ * 清空事件日志二次确认（`18` §7.4 E-8 文案基础；**2026-12-09 改口径**）。
+ *
+ * ## 改了什么
+ *
+ * 旧实现在日志页点了就直接 `EventLog.clear()`（**只清模块 App 本进程**），
+ * 而事件日志是五个进程各写一份 —— 用户清完导出一看，宿主端 / 蓝牙侧 / system 侧
+ * 的旧记录一条不少，像没生效。现在：
+ *   · 点了只弹这个确认框；
+ *   · 确认后走 [LogCleaner.clearAll]：本进程 + 宿主端 + 小米智能卡 + 蓝牙扩展 +
+ *     system 侧 + 三击 Hook + 超级岛（②~⑥ 靠 root 原地截断，含各自的 `hook.sig`）。
+ *
+ * ## 为什么放到 IO 线程
+ *
+ * ②~⑥ 要 `su`（首次还要等授权弹窗），最坏 12 s —— 主线程会 ANR。
+ * 期间 `SettingsState.clearingLogs = true`：日志页按钮置灰 + 文案「清空中…」。
+ *
+ * 结果**如实**提示（toast 两行封顶）：没 root 就说「其余进程未清」，不假装成功。
+ */
 @Composable
 fun ClearLogDialog() {
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
     ConfirmDialog(
         show = SettingsState.showClearLogDialog,
-        title = "清空事件日志？",
-        body = "将删除本机全部 500 条以内的事件记录，清空后无法恢复。",
+        title = "清空全部日志？",
+        body = "将清空本机所有进程的日志：模块、官方 App、小米智能卡、" +
+            "蓝牙扩展、system 侧、超级岛。清空后无法恢复。",
         confirmText = "清空",
-        onConfirm = { /* T05：经桥触发宿主 EventLog.clear（架构 A 下不可达） */ },
+        onConfirm = {
+            if (!SettingsState.clearingLogs) {
+                SettingsState.clearingLogs = true
+                scope.launch {
+                    val res = try {
+                        withContext(Dispatchers.IO) { LogCleaner.clearAll() }
+                    } catch (_: Throwable) {
+                        null
+                    } finally {
+                        SettingsState.clearingLogs = false
+                    }
+                    // 页面列表立刻归零，再按实际文件内容刷一次（清空后应为空）
+                    SettingsState.logEntries = emptyList()
+                    try {
+                        LogRefresher.refresh()
+                    } catch (_: Throwable) {
+                    }
+                    val msg = res?.toastText() ?: "清空失败：执行异常"
+                    android.widget.Toast.makeText(ctx, msg, android.widget.Toast.LENGTH_LONG).show()
+                }
+            }
+        },
         onDismiss = { SettingsState.showClearLogDialog = false },
         backdrop = LocalBhBackdrop.current,
     )

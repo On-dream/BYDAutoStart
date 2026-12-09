@@ -72,10 +72,29 @@ object WatchRequest {
         }
 
         /** M1 窗口用：拿结论而不是裸帧，才能把「云端暂无数据」和「网络超时」分开记日志。 */
-        override fun poll(cred: Credential?, budgetMs: Long): FetchOutcome {
+        override fun poll(
+            cred: Credential?,
+            budgetMs: Long,
+            allowTrigger: Boolean,
+        ): FetchOutcome {
             if (cred == null) return FetchOutcome.Failed("noCred")
-            return pollStatus(cred, budgetMs = budgetMs, maxTries = 2, retryGapMs = 800L)
+            return pollStatus(
+                cred,
+                budgetMs = budgetMs,
+                maxTries = 2,
+                retryGapMs = 800L,
+                allowTrigger = allowTrigger,
+            )
         }
+
+        /**
+         * 本进程最近一次**成功触发**的时刻（`ensureSerial` 里 `rtTriggeredAt` 被写入的那一刻）。
+         *
+         * 2026-12-09（5.1.11 / F3）：轮间隔改从这里算 —— 轮起点记在唤醒**之前**，而触发发生在
+         * 唤醒**之后**，两者差一个唤醒 HTTP（0.2~0.5 s，超时 1.5 s）。用轮起点算 MIN 会让
+         * 实际触发间隔短于 [BridgeContract.RT_TRIGGER_MIN_GAP_MS]，落点差几十毫秒就被地板挡回。
+         */
+        override fun lastTriggerAtMs(): Long = rtTriggeredAt
 
         /** 接通 G-4/A7 的唤醒（此前 StatusPoller 里那条 `AWAKE` 是假的，从未真正发请求）。 */
         override fun awake(cred: Credential?): Boolean = WatchRequest.awake(cred)
@@ -637,6 +656,14 @@ object WatchRequest {
     /** 累计换号次数（跨窗口累加，调用方自己取差）。 */
     fun serialSeq(): Int = rtSerialSeq
 
+    /**
+     * 最近一次**成功触发**的时刻（`vehicleRealTimeRequest` 拿到新 serial 那一刻，ms）；0 = 无会话。
+     *
+     * 2026-12-09（5.1.11 / F3）：周期制的「两轮间隔」改从这里起算，见
+     * `StatusPoller.tick` / `CommandSender.verifyInternal` 里的说明。
+     */
+    fun lastTriggerAtMs(): Long = rtTriggeredAt
+
     /** 距本次触发过去了多久（ms）；无会话返回 0。 */
     private fun sessionAgeMs(now: Long = System.currentTimeMillis()): Long =
         if (rtTriggeredAt <= 0L) 0L else (now - rtTriggeredAt).coerceAtLeast(0L)
@@ -735,8 +762,29 @@ object WatchRequest {
      * 触发只在三种情况下发生：① 没有会话；② serial 超 [BridgeContract.RT_SERIAL_TTL_MS]；
      * ③ 换了车（VIN 变了）。触发本身串行 + 有最小间隔，失败时不会每个 tick 重打一次。
      */
-    private fun ensureSerial(cred: Credential, leftMs: Long): String? {
+    private fun ensureSerial(cred: Credential, leftMs: Long, allowTrigger: Boolean = true): String? {
         if (serialUsable(cred, System.currentTimeMillis())) return rtSerial
+        // ★ 2026-12-09（5.1.11 / F2）**轮间空档只读不换号**。
+        //
+        // 周期制里「本轮已拿到有效车况 → 等 MIN 地板开下一轮」这段空档，tick 仍然会取帧。
+        // 旧实现照样走下面的触发分支：`rtNeedNewSerial`（上一条规则：采到新鲜帧就想要下一号）
+        // 一置位，空档里的第一次读就换号 ⇒ 07:24:37 那种「轮外多余换号」，既把上一轮唤醒
+        // 刚启动的采样作废，又让下一次真该换号时被 2.5 s 地板挡回（07:24:38 白打一发唤醒）。
+        //
+        // 空档里允许的只有一件事：**用现有号继续读**。所以这里忽略 `rtNeedNewSerial`，
+        // 只要号还在寿命内就交回去；号真没有 / 超 TTL 才放弃本 tick（打 `noTrigger`，
+        // 不是故障，`StatusPoller` 按 DEBUG 记）。
+        if (!allowTrigger) {
+            val now = System.currentTimeMillis()
+            val s = rtSerial
+            return if (s != null && rtVin == cred.vin && rtTriggeredAt > 0L &&
+                now - rtTriggeredAt <= BridgeContract.RT_SERIAL_TTL_MS
+            ) {
+                s
+            } else {
+                null
+            }
+        }
         synchronized(rtLock) {
             val now = System.currentTimeMillis()
             if (serialUsable(cred, now)) return rtSerial
@@ -796,8 +844,17 @@ object WatchRequest {
      *
      * @param force 忽略节流（模块 App 手动"获取车况"按钮用）
      */
-    private fun pollOnce(cred: Credential, leftMs: Long, force: Boolean): FetchOutcome {
-        val serial = ensureSerial(cred, leftMs) ?: return FetchOutcome.Failed("trigger")
+    private fun pollOnce(
+        cred: Credential,
+        leftMs: Long,
+        force: Boolean,
+        allowTrigger: Boolean = true,
+    ): FetchOutcome {
+        val serial = ensureSerial(cred, leftMs, allowTrigger) ?: return FetchOutcome.Failed(
+            // 两种「没号」要分开：`trigger` = 换号被地板挡下（预期内的节奏事件）；
+            // `noTrigger` = 轮内空档不许换号（F2），本轮已结束、等下一轮，连日志都不该 WARN。
+            if (allowTrigger) "trigger" else "noTrigger",
+        )
         synchronized(rtLock) {
             val now = System.currentTimeMillis()
             if (!force && rtLastPollAt > 0L && now - rtLastPollAt < BridgeContract.RT_POLL_GAP_MS) {
@@ -865,13 +922,18 @@ object WatchRequest {
      * @param retryGapMs 两次请求的最小间隔（**≥600 ms**，绝不打成突发）
      * @param budgetMs   总时间预算；0 = 不设限
      * @param force      忽略 1.5 s 节流（手动刷新）
+     * @param allowTrigger 是否允许换号（默认 true，2026-12-09 / F2）。
+     *   传 false = **轮间空档**：只许用现有串号读，不许重新触发；号不在手就打
+     *   `Failed("noTrigger")`。周期制里只有「开新一轮的那个 tick」该传 true。
      */
+    @JvmOverloads
     fun pollStatus(
         cred: Credential?,
         budgetMs: Long = 0L,
         maxTries: Int = 2,
         retryGapMs: Long = 800L,
         force: Boolean = false,
+        allowTrigger: Boolean = true,
     ): FetchOutcome {
         if (cred == null) return FetchOutcome.Failed("noCred")
         val t0 = System.currentTimeMillis()
@@ -884,7 +946,7 @@ object WatchRequest {
         while (i < maxTries) {
             val l = left()
             if (l <= 700L) return if (i == 0) FetchOutcome.Failed("budget") else last
-            val o = pollOnce(cred, l, force && i == 0)
+            val o = pollOnce(cred, l, force && i == 0, allowTrigger)
             when (o) {
                 // 拿到帧 / 云端明确拒绝 / **云端已受理但暂无数据** —— 本轮都已有定论，立即交回。
                 //
@@ -899,7 +961,8 @@ object WatchRequest {
                 is FetchOutcome.Failed -> {
                     // 触发失败受 RT_TRIGGER_MIN_GAP_MS 地板约束，紧接着重试一定被挡回 null
                     // ⇒ 不 sleep，本 tick 直接收手（真网络故障下个 tick 再来）。
-                    if (o.stage == "trigger") return o
+                    // `noTrigger`（F2：空档不许换号）同理 —— 重试也不会变出串号。
+                    if (o.stage == "trigger" || o.stage == "noTrigger") return o
                     last = o
                 }
             }

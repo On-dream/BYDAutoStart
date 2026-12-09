@@ -91,8 +91,20 @@ object XposedServiceGate {
         val win = (all[BridgeContract.KEY_WINDOW_SECONDS] as? Number)?.toInt()
         SettingsState.windowSeconds = win ?: BridgeContract.DEF_WINDOW_SECONDS
         val poll = (all[BridgeContract.KEY_POLL_INTERVAL_MS] as? Number)?.toInt()
-        SettingsState.pollIntervalSec =
-            (poll ?: BridgeContract.DEF_POLL_INTERVAL_MS) / 1000
+            ?: BridgeContract.DEF_POLL_INTERVAL_MS
+        // ★ 2026-12-09（5.1.12）：滑块档位 3/4/5 s → **2.5/3.5/4.5 s**（用户要求 A 案）。
+        // 存量 prefs 里是旧档位，必须**落盘迁移**而不能只改显示 —— 四个注入进程读的是
+        // remote prefs 原值，只改 UI 会出现「设置页显示 2.5 秒、执行层还按 3 秒跑」。
+        // 旧档位 3000/4000/5000 在新档位里都不存在，所以映射无歧义（同档位下移 0.5 s）。
+        val migrated = migratePollInterval(poll)
+        SettingsState.pollIntervalMs = migrated
+        if (migrated != poll) {
+            EventLog.info(
+                "CONFIG",
+                "轮询间隔档位迁移：${poll}ms → ${migrated}ms（5.1.12 起 3/4/5 s → 2.5/3.5/4.5 s）",
+            )
+            writePollIntervalMs(migrated)
+        }
         val present = all[BridgeContract.KEY_CRED_PRESENT] as? Boolean ?: false
         SettingsState.credPresent = present
         // 授权时间：**兼容 String**（remote prefs 里的值会被框架序列化成 String，
@@ -257,10 +269,24 @@ object XposedServiceGate {
         republishConfig()
     }
 
-    fun writePollIntervalSec(seconds: Int) {
-        editor()?.putInt(BridgeContract.KEY_POLL_INTERVAL_MS, seconds * 1000)?.commit()
-        SettingsState.pollIntervalSec = seconds
+    fun writePollIntervalMs(ms: Int) {
+        editor()?.putInt(BridgeContract.KEY_POLL_INTERVAL_MS, ms)?.commit()
+        SettingsState.pollIntervalMs = ms
         republishConfig()
+    }
+
+    /**
+     * 旧档位 → 新档位（2026-12-09 5.1.12）。
+     *
+     * 滑块从「3 / 4 / 5 秒」改成「2.5 / 3.5 / 4.5 秒」：旧值 3000/4000/5000 在新档位里
+     * 都不存在，所以按「同档位下移 0.5 s」映射即可，无歧义；其它值（含老版本的 1000）原样返回，
+     * 由 `ConfigStore.pollCycleMinMs` 的 clamp 兜底。
+     */
+    private fun migratePollInterval(ms: Int): Int = when (ms) {
+        3_000 -> 2_500
+        4_000 -> 3_500
+        5_000 -> 4_500
+        else -> ms
     }
 
     /**
@@ -290,7 +316,7 @@ object XposedServiceGate {
         append("enabled=").append(SettingsState.enabled).append("\n")
         append("mode=").append(SettingsState.mode).append("\n")
         append("windowSeconds=").append(SettingsState.windowSeconds).append("\n")
-        append("pollIntervalMs=").append(SettingsState.pollIntervalSec * 1000).append("\n")
+        append("pollIntervalMs=").append(SettingsState.pollIntervalMs).append("\n")
     }
 
     /**

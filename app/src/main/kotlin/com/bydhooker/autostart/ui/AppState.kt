@@ -25,8 +25,13 @@ object SettingsState {
     var enabled: Boolean by mutableStateOf(true)
     var mode: String by mutableStateOf("M1")            // 内部值 M1/M2；上屏去代号（§12.6）
     var windowSeconds: Int by mutableStateOf(BridgeContract.DEF_WINDOW_SECONDS)
-    /** 「轮询间隔」= **两轮之间隔多久**（秒，3/4/5）。2026-12-08 起直连 POLL_CYCLE_MIN_MS。 */
-    var pollIntervalSec: Int by mutableStateOf(BridgeContract.DEF_POLL_INTERVAL_MS / 1000)
+    /**
+     * 「轮询间隔」= **两轮之间隔多久**（**毫秒**，2 500 / 3 500 / 4 500）。
+     *
+     * 2026-12-09（5.1.12）由「秒（Int）」改为「毫秒」：滑块现在有 0.5 s 档位
+     * （2.5 / 3.5 / 4.5 s），用整秒表达不了 2.5。
+     */
+    var pollIntervalMs: Int by mutableStateOf(BridgeContract.DEF_POLL_INTERVAL_MS)
 
     // ---- NFC 方案（`docs/30` §3：与 APP 方案各带独立开关 + 独立模式）----
     /** NFC 方案开关。**独立于 [enabled]**（后者是 APP 方案开关，14:2x 拍板后不再是总开关）。 */
@@ -242,6 +247,14 @@ object SettingsState {
     // ---- 弹窗 ----
     var showClearCredDialog: Boolean by mutableStateOf(false)
     var showClearLogDialog: Boolean by mutableStateOf(false)
+
+    /**
+     * 正在清空全部日志（2026-12-09）。
+     *
+     * 清空要逐条 `su` 截断别的进程的日志（最坏 12 s），期间按钮置灰并把文案改成
+     * 「清空中…」—— 否则用户会连点，第二次 su 和在途的那次撞在一起。
+     */
+    var clearingLogs: Boolean by mutableStateOf(false)
 
     // Step 2G（2026-11-09）：授权弹窗。
     //  - showAuthDialog = 弹窗可见；
