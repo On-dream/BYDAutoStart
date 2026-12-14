@@ -817,10 +817,29 @@ public final class BleLocalExec {
                     // 被中断也照样发，宁可早一点也不要漏
                 }
             }
+            // 记下"下电指令发出"的时刻：关窗的 1 s 间隔从这里算起（同落锁 1.5 s 的口径）
+            final long offSentAt = System.currentTimeMillis();
             boolean off = CommandSender.INSTANCE.sendCloseAir(cred);
             EventLog.INSTANCE.info("BLE_AUTOLOCK", off
                     ? "已下发落锁下电（CLOSEAIR，实测会让整车下电）"
                     : "落锁下电未受理，本次不重试");
+
+            // 5.1.20（2026-12-14 用户口径）：下电指令发出 1 s 后接一条关车窗（CLOSEWINDOW）。
+            // 云端关窗有「车辆已熄火」前置，所以永远排在下电之后；无论下电受理与否都发
+            // （用户口径是"指令发出后接一个关窗指令"，不是"受理成功才关窗"）。
+            long winWait = BridgeContract.BLE_POWER_OFF_CLOSE_WINDOW_DELAY_MS
+                    - (System.currentTimeMillis() - offSentAt);
+            if (winWait > 0) {
+                try {
+                    Thread.sleep(winWait);
+                } catch (InterruptedException ignored) {
+                    // 被中断也照样发，宁可早一点也不要漏
+                }
+            }
+            boolean win = CommandSender.INSTANCE.sendCloseWindow(cred);
+            EventLog.INSTANCE.info("BLE_AUTOLOCK", win
+                    ? "已下发关车窗（CLOSEWINDOW）"
+                    : "关车窗未受理，本次不重试");
         }
 
         // 下发完再查一次车况，把"到底锁没锁、到底下没下电"落成证据（4.3.3）。

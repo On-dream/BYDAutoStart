@@ -381,8 +381,21 @@ android {
         //   用户可以把要求收紧到「必须贴到车边才解锁」。写盘夹取一并从 coerceIn(-90,-60)
         //   放宽到 (-90,-50)，否则 UI 能拖到 -50 但落盘被夹回 -60、滑块与生效值分叉。
         //   落锁阈值上界仍动态跟随 `enter - 1`，无需改动；存量值都 ≤ -60，不需要迁移。
-        versionCode = 549
-        versionName = "5.1.19"
+        // 5.1.20（2026-12-14 20:1x）：「落锁下电」开关改名**「落锁下电关窗」**并接关车窗指令
+        //   （用户要求；小字文案不动）—— 打开该开关时，下电（CLOSEAIR）指令发出 **1 s** 后
+        //   接一条 `CLOSEWINDOW`（关车窗）。命令字来自车控 App qinl 源码 `WatchCloud.CMD_TYPE`
+        //   `windows→CLOSEWINDOW`（`air_vent→DOWNWINDOW` 是降窗，别混）；云端关窗有
+        //   「车辆已熄火」前置（官方 App 联动步骤实证），故恒排在下电之后、间隔从发出时刻算。
+        //   仅 UI 标题与新增下发链路，无 prefs/键位变更，存量开关状态无缝继承。
+        // 5.2.0（2026-12-14 20:4x，用户定为次版本号）：车机 BT 抑制勘误修复（用户要求复核 OS3 适配时揪出，docs/79 §10）——
+        //   原实现 `BluetoothManager.getConnectedDevices(profile)` 聚合 8 profile 是**错的 API**：
+        //   AOSP 该方法只收 GATT/GATT_SERVER，其余 7 个必抛 IllegalArgumentException 被吞，
+        //   车机走 HFP ⇒ state() 恒 DISCONNECTED，三条链的抑制从未生效（OS3/OS4 同）。
+        //   改为 `BluetoothDevice.isConnected()`（按车机 MAC 判 ACL 链路，A 案）；OS3 适配
+        //   （BleTargets 类名 / bluetooth_restricte_state / uid 1002 白名单）经 OS3.0.314.0
+        //   实包核对全部正常。docs/79 补 §10 勘误。
+        versionCode = 552
+        versionName = "5.2.0"
 
 
         // 体积（2026-11-23）：只保留 arm64-v8a。

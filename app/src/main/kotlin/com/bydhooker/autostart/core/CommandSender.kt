@@ -114,6 +114,25 @@ object CommandSender {
         sendCommand(cred, BridgeContract.CMD_CLOSE_AIR, AC_PARAMS_MAP, "落锁下电")
 
     /**
+     * 下发**关车窗**（5.1.20，2026-12-14）——`commandType = CLOSEWINDOW`。
+     *
+     * 证据：车控 App qinl 源码 `WatchCloud.CMD_TYPE` `windows → CLOSEWINDOW`
+     * （`air_vent → DOWNWINDOW` 是降窗，别混）；中文反馈「关车窗」。
+     * 仅在「落锁下电关窗」开关打开时，由 [hook.ble.BleLocalExec] 在下电
+     * （[sendCloseAir]）指令发出 [BridgeContract.BLE_POWER_OFF_CLOSE_WINDOW_DELAY_MS] 后调用。
+     *
+     * `controlParamsMap` 用 `"{}"`（与 [sendLock]/[sendUnlock] 同构的无参命令）——
+     * qinl 对非空调类命令填 `ZERO_PARAMS`（17 字段全零，即本类的 [AC_PARAMS_MAP]），
+     * 但 E 路线实测无参命令 `{}` 同样受理（lock/OPENDOOR 样本），参数内容对这类命令
+     * 不是判据。若实车发现被拒，再换 `AC_PARAMS_MAP` 对齐 qinl。
+     *
+     * 云端关窗有「车辆已熄火」前置（官方 App 联动：先熄火成功才继续关窗），
+     * 所以本命令永远排在下电之后，不单独出现。
+     */
+    fun sendCloseWindow(cred: Credential): Boolean =
+        sendCommand(cred, BridgeContract.CMD_CLOSE_WINDOW, "{}", "关车窗")
+
+    /**
      * 统一的下发骨架：构造内层报文 → `remoteControl` → **只看受理**（`code=="0"`）。
      *
      * 三条硬约束对所有命令一致：只发一次、不重试、`respondData` 不用于判成功。

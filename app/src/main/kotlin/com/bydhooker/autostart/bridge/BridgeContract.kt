@@ -135,7 +135,9 @@ object BridgeContract {
     const val DEF_BLE_AUTO_LOCK = false
 
     /**
-     * 落锁下电（4.3.0；4.8.0 起 UI 文案从「落锁时关闭空调」改为「落锁下电」）。
+     * 落锁下电（4.3.0；4.8.0 起 UI 文案从「落锁时关闭空调」改为「落锁下电」；
+     * **5.1.20 起 UI 标题改为「落锁下电关窗」**——下电指令发出 1 s 后接一条 [CMD_CLOSE_WINDOW]，
+     * 小字文案「通过关闭空调指令实现下电」不动）。
      *
      * 实际下发的是 `CLOSEAIR`，但**实车确认它会让整车下电**：2026-12-01 18:45 与 19:57
      * 两次实测，落锁后车况 `powerGear=1`、仪表断电。所以面向用户一律说"下电"，
@@ -755,6 +757,13 @@ object BridgeContract {
     /** 落锁后多久再发下电指令（4.3.1）。两条云端指令挨着发容易撞冲突/限频，隔开 1.5 s。 */
     const val BLE_LOCK_POWER_OFF_DELAY_MS = 1_500L
 
+    /**
+     * 下电指令发出后多久接关窗指令（5.1.20，2026-12-14 用户口径「下电指令发出 1 s 后
+     * 接一个关窗指令」）。间隔从**下电指令发出时刻**算（同 [BLE_LOCK_POWER_OFF_DELAY_MS]
+     * 扣发送耗时的口径），不是从回包算。
+     */
+    const val BLE_POWER_OFF_CLOSE_WINDOW_DELAY_MS = 1_000L
+
     // ---- 落锁后的车况复核（4.3.3 起步，4.8.1 拆成两个预算）----
     //
     // 【为什么要拆】门锁和"下电"的变化速度完全不同：
@@ -820,5 +829,23 @@ object BridgeContract {
      * 能发的只有这一条；车控 App 的**回执文案**也只写「已确认空调」——引用原文时别改写。
      */
     const val CMD_CLOSE_AIR = "CLOSEAIR"
+
+    /**
+     * 关车窗（5.1.20，2026-12-14 用户要求）——「落锁下电关窗」开关打开时，
+     * 下电（[CMD_CLOSE_AIR]）指令发出 [BLE_POWER_OFF_CLOSE_WINDOW_DELAY_MS] 后接这一条。
+     *
+     * 命令字证据（车控 App qinl 源码 `WatchCloud.CMD_TYPE`）：
+     * · `windows → CLOSEWINDOW`（关窗）；`air_vent → DOWNWINDOW`（降窗，是另一回事）。
+     * · 中文反馈 `ActionFeedback`：`"windows" → "关车窗"`，`BleLinkage` BLE 直连侧同名
+     *   `RISE_AUTO_WINDOW`（rise = 升窗 = 关窗）。
+     *
+     * ⚠️ 官方 proto（`RemoteControl.proto`）写「0x11: 远程关窗(此功能采用591功能号实现)」——
+     * 那是云控通道的 functionNum，本工程 watch 通道**没有** functionNum 字段，
+     * 不要把 591 抄进报文（同 [CMD_LOCK] 的 1002 教训）。
+     *
+     * 【为什么隔 1 s】云端关窗有前置「车辆已熄火」（官方 App 联动步骤：先熄火成功才继续关窗，
+     * 否则「关窗已中止」）。下电与关窗挨着发容易撞冲突/限频，且下电生效是秒级动作，隔 1 s 再发。
+     */
+    const val CMD_CLOSE_WINDOW = "CLOSEWINDOW"
     const val CMD_ENGINE_START = "RUNENGINENODRIVE"
 }

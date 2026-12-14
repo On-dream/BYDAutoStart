@@ -455,13 +455,14 @@ private fun BleLockCard() {
             enabled = on,
         )
         CardDivider()
-        // 「落锁下电」：下发的是 `CLOSEAIR`，但**实车确认它确实会让车下电**
+        // 「落锁下电关窗」（5.1.20 标题由「落锁下电」改）：下发的是 `CLOSEAIR`，但**实车确认它确实会让车下电**
         // （2026-12-01 用户两次实测：18:45 与 19:57 落锁后车况均为 powerGear=1，且仪表断电）。
-        // 所以标题就叫「落锁下电」，小字说明实现路径，避免"关空调≠下电"的旧结论误导。
+        // 下电指令发出 1 s 后再接一条 `CLOSEWINDOW`（关车窗，2026-12-14 用户要求）。
+        // 小字不动（「通过关闭空调指令实现下电」），标题上的"关窗"已说明新增动作。
         SwitchPreference(
             checked = SettingsState.bleAutoLockPowerOff,
             onCheckedChange = { XposedServiceGate.writeBleAutoLockPowerOff(it) },
-            title = "落锁下电",
+            title = "落锁下电关窗",
             summary = "通过关闭空调指令实现下电",
             enabled = lockOn,
         )
