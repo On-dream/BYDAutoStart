@@ -3,10 +3,12 @@ package com.bydhooker.autostart.hook.ble;
 import android.bluetooth.BluetoothAdapter;
 import android.bluetooth.BluetoothDevice;
 import android.bluetooth.BluetoothManager;
+import android.bluetooth.BluetoothProfile;
 import android.content.Context;
 
 import com.bydhooker.autostart.bridge.ConfigStore;
 
+import java.util.List;
 import java.util.Set;
 
 /**
@@ -34,10 +36,18 @@ import java.util.Set;
  * 即 8 个 profile 里 7 个全被 `catch (Throwable)` 静默吞掉、只剩 GATT 真执行，而车机
  * （元Pro）走的是 **HFP**（docs/79 §1 实测，A2DP 都连不上）⇒ 恒 DISCONNECTED，抑制从未生效。
  * 现改为 `BluetoothDevice.isConnected()`：按车机 MAC 判 **ACL 链路**（任何 profile 连着即 true），
- * 正对本判据语义「车机有链路 ⇒ 通电」。签名两头不一致（OS3 只有 hidden 无参版、SDK 37.2 只有
- * public `isConnected(int transport)`），故 [isConnectedCompat] 反射双签名兼容。它在 API 31 起
- * 标 deprecated（替代品 `BluetoothManager.getConnectionState(dev, profile)` 同样只支持 GATT，
- * 对 HFP 无用），但 API 仍工作，且 docs/74 已核过它走 `AdapterServiceBinder` 门禁、
+ * 正对本判据语义「车机有链路 ⇒ 通电」。
+ * 【2026-12-24 再对齐 feature/ble-direct-v6 6.3.9（docs/134）】判定顺序定稿为：
+ *   ① 首选**反射无参** `BluetoothDevice.isConnected()`：true 即 CONNECTED、false 即 DISCONNECTED
+ *      （12-23 21:18 实车正向：车机上电且手机已连车机 BT → true；断开/断电 → false）；
+ *   ② **仅反射抛异常时**才回落 8-profile 循环（老 ROM 兼容路径）；
+ *   ③ **不要用全局 `getProfileConnectionState`**（pstate）：实测 HFP 在车机已断开时也恒为 2，
+ *      会造成假阴性（docs/134）；7 个经典 profile 的 `bm.getConnectedDevices()` 在 API 37
+ *      全抛 `Profile not supported: N`，仅 GATT 能返回且列表不含车机。
+ *   （12-14 版曾用「无参失败再试带参 isConnected(int)」双签名兜底；6.3.9 实测无参反射在
+ *   OS3/OS4 都可用，带参版属 dead code，按图去掉，改回落 profile 循环。）
+ * 它在 API 31 起标 deprecated（替代品 `BluetoothManager.getConnectionState(dev, profile)` 同样只支持
+ * GATT，对 HFP 无用），但 API 仍工作，且 docs/74 已核过它走 `AdapterServiceBinder` 门禁、
  * uid 1002 白名单放行。想要 profile 级细分再换
  * `BluetoothAdapter.getProfileProxy()` + `BluetoothProfile.getConnectedDevices()`（B 案）。
  *
@@ -53,6 +63,28 @@ public final class BleCarBt {
     public static final int DISCONNECTED = 0;
     /** 无法判断：没选车机 / 适配器不可用 / 查询异常。**调用方按"未连接"的既有路径走**。 */
     public static final int UNKNOWN = -1;
+
+    /**
+     * 参与判定的 profile —— **仅作首选判据（反射 isConnected）抛异常时的兜底**（老 ROM 兼容路径）。
+     *
+     * 【为什么是一组而不是单个】实测本机对 `元Pro` 只有 HFP 连得上、A2DP 两次都失败
+     * （`docs/79 §1`，19:36:18/19:36:19 两次 CONNECTING→DISCONNECTED）。只看 A2DP 会
+     * 永远判"未连接"；只看 HEADSET 又会漏掉"只连了媒体"的车主。所以**任一 profile 连上即算已连接**。
+     *
+     * ⚠️ API 37（OS4）实测：7 个经典 profile 的 `bm.getConnectedDevices()` 全抛
+     * `IllegalArgumentException("Profile not supported: N")`，只有 GATT 返回列表且不含车机
+     * （docs/134）——这条兜底在 OS4 上基本恒 DISCONNECTED，只在反射不可用的老 ROM 上有效。
+     */
+    private static final int[] PROFILES = {
+            BluetoothProfile.HEADSET,   // 1  HFP —— 本机车机实际走这条
+            BluetoothProfile.A2DP,      // 2
+            11,                         // A2DP_SINK（@hide，SDK 无常量）
+            12,                         // AVRCP_CONTROLLER（@hide）
+            6,                          // PBAP（@hide）
+            9,                          // MAP（@hide）
+            4,                          // HID_HOST（@hide）
+            BluetoothProfile.GATT,      // 7  BLE 链路（车机若走 GATT 也算"有链路"）
+    };
 
     /** 已配对集合缓存（`getBondedDevices()` 只在需要找设备时命中，60 s 足够）。 */
     private static volatile BluetoothDevice sDev;
@@ -95,12 +127,30 @@ public final class BleCarBt {
             BluetoothDevice dev = device(ad, mac);
             if (dev == null) return UNKNOWN;               // 没配对/已重配对 ⇒ 让调用方回落到既有判据
 
-            // 2026-12-14（勘误后的实现，A 案）：按 ACL 链路判「有链路 = 车机通电」。
-            // 不再用 BluetoothManager.getConnectedDevices(profile) —— 那个 API 只收
-            // GATT/GATT_SERVER，HFP/A2DP 等一律抛 IllegalArgumentException（见类头勘误）。
-            Boolean conn = isConnectedCompat(dev);
-            if (conn == null) return UNKNOWN;
-            return conn ? CONNECTED : DISCONNECTED;
+            // ① 首选：反射无参 `BluetoothDevice.isConnected()`（docs/134 实车正向验证：
+            //    12-23 21:18 车机上电且手机已连车机 BT → true；断开/断电 → false）。
+            //    true 即 CONNECTED、false 即 DISCONNECTED —— 能拿到布尔答案就直接返回。
+            //    注意：不要用 getProfileConnectionState（HFP pstate 断开时也恒为 2，假阴性，docs/134）。
+            try {
+                Object r = BluetoothDevice.class.getMethod("isConnected").invoke(dev);
+                if (Boolean.TRUE.equals(r)) return CONNECTED;
+                return DISCONNECTED;
+            } catch (Throwable ignored) {
+                // ② 反射抛异常（方法不存在/不可调用）→ 才回落 profile 循环（老 ROM 兼容）
+            }
+
+            // 兜底：遍历 profile 调 BluetoothManager.getConnectedDevices(profile)。
+            // API 37 实测 7 个经典 profile 全抛 "Profile not supported: N"、仅 GATT 能返回
+            // 且列表不含车机（docs/134），故这里基本走到底 return DISCONNECTED；
+            // 逐 profile catch，避免单个失败拖累其它。
+            for (int profile : PROFILES) {
+                try {
+                    List<BluetoothDevice> list = bm.getConnectedDevices(profile);
+                    if (list != null && list.contains(dev)) return CONNECTED;
+                } catch (Throwable ignored) {
+                }
+            }
+            return DISCONNECTED;
         } catch (Throwable t) {
             return UNKNOWN;
         }
@@ -109,39 +159,6 @@ public final class BleCarBt {
     /** 是否"确定已连接"（调用方最常用的形态，语义自解释）。 */
     public static boolean connected() {
         return state() == CONNECTED;
-    }
-
-    /**
-     * `BluetoothDevice.isConnected` 双签名兼容（2026-12-14）。
-     *
-     * 【为什么要反射】两个系统的签名对不上：
-     * · OS3（API 36）framework：只有 hidden **无参** `isConnected()Z` —— OS3.0.314.0 实包里
-     *   系统代码 12 处全调无参版，带参版零调用；
-     * · compileSdk 37.2 public：只有 **`isConnected(int transport)`**（TRANSPORT_BREDR/LE，
-     *   API 37 起 public），无参版不在 public SDK（javap 实证）。
-     * 直接调任何一个都会在另一头炸（编译不过 / 运行时 NoSuchMethodError）。反射两头都吃，
-     * 且本进程 uid 1002 是平台签名共享 uid，不受 hidden API 限制。
-     *
-     * @return true/false = 查到了；null = 两个签名都不可用（调用方转 UNKNOWN）
-     */
-    private static Boolean isConnectedCompat(BluetoothDevice dev) {
-        // ① 无参版（OS3 + 大概率 OS4 也保留）：语义 = 不分 transport，任何链路连着即 true
-        try {
-            return (Boolean) dev.getClass().getMethod("isConnected").invoke(dev);
-        } catch (NoSuchMethodException ignored) {
-            // 继续走 ②
-        } catch (Throwable t) {
-            return null;
-        }
-        // ② 带参版（API 37+）：BREDR / LE 两个 transport 都查，任一连着即 true
-        try {
-            java.lang.reflect.Method m = dev.getClass().getMethod("isConnected", int.class);
-            boolean r = Boolean.TRUE.equals(m.invoke(dev, 2 /* TRANSPORT_BREDR */));
-            if (!r) r = Boolean.TRUE.equals(m.invoke(dev, 1 /* TRANSPORT_LE */));
-            return r;
-        } catch (Throwable t) {
-            return null;
-        }
     }
 
     /** 按 MAC 取已配对设备；60 s 内复用同一个对象（`BluetoothDevice` 本身不可变，安全）。 */

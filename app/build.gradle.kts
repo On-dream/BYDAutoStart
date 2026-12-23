@@ -394,8 +394,11 @@ android {
         //   改为 `BluetoothDevice.isConnected()`（按车机 MAC 判 ACL 链路，A 案）；OS3 适配
         //   （BleTargets 类名 / bluetooth_restricte_state / uid 1002 白名单）经 OS3.0.314.0
         //   实包核对全部正常。docs/79 补 §10 勘误。
-        versionCode = 552
-        versionName = "5.2.0"
+        // 5.2.1（2026-12-24 00:4x）：车机 BT 判定按 feature/ble-direct-v6 6.3.9 再对齐（docs/79 §10.4）——
+        //   ① 首选反射无参 isConnected() 直接开/关；② 仅反射抛异常才回落 8-profile 循环兜底；
+        //   去掉带参 isConnected(int) 分支（12-23 实测无参反射可用，dead code）；禁 pstate（会假阴性）。
+        versionCode = 553
+        versionName = "5.2.1"
 
 
         // 体积（2026-11-23）：只保留 arm64-v8a。
