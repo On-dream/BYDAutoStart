@@ -591,7 +591,7 @@ private fun BleSignalCard() {
                     "${BleUiState.pocketCountdown} 秒后开始取样，请把手机放进口袋"
                 BleUiState.measuring -> "测量中…（请保持手机位置不动）"
                 BleUiState.lastRssi != null -> "${BleUiState.lastTag} ${BleUiState.lastRssi} dBm"
-                SettingsState.bleMac.isEmpty() -> "请先选择车机蓝牙"
+                SettingsState.bleMac.isEmpty() -> "请先选择车辆BLE"
                 else -> "尚未测量"
             },
             startAction = {

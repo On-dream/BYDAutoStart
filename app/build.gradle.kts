@@ -483,8 +483,13 @@ android {
         //  不重试不断链 → LINK_ONLY 60s 保持连接仅取 RSSI（M1 开窗/M2 复核顺延）；云端受理后
         //  已认证会话直接复用、LINK_ONLY 原连接重启握手、AUTHING 拆旧重建；云端失败回退本地；
         //  落锁恒校验车速。
-        versionCode = 663
-        versionName = "6.3.13"
+        // 6.4.1（docs/139）：清除凭据一并清 BLE 钥匙材料（remote prefs 4 键 + 蓝牙侧
+        //  ble_cfg.txt 立即重写），并加「未授权拒写材料」闸门防在途请求回灌。
+        //  版本名接续主库最新 tag v6.4.0（该 tag 对应源码 6.3.13 / vc 663）；vc +1 = 664。
+        // 6.4.2（docs/140）：BLE 页「使用须知」的「第一次使用」「开关的作用」补「选择车机蓝牙」介绍
+        //  （已配对车机媒体蓝牙 → 判断车是否仍上电；开关打开后才能选）；docs/ble-guide-copy.txt 同步。
+        versionCode = 665
+        versionName = "6.4.2"
 
 
         // 体积（2026-11-23）：只保留 arm64-v8a。

@@ -14,6 +14,17 @@
 -keep class com.wbsk.CryptoTool { *; }
 -keepclasseswithmembernames class * { native <methods>; }
 
+# ---- 原厂造帧库桩类（6.1.13，12-15 早晨解锁失败根因）----
+#
+# libJniBtLib.so 是**运行期按类名/方法名找类**的，R8 只看静态引用：
+#  - 造帧前 `FindClass("com.byd.ble.channel.utils.SignCheck")` 并调 check()/读 realCer，
+#    源码里没人 new 它 → R8 整个删掉 → 每次 native 调用抛 ClassNotFoundException
+#    （release 包实测 dex 里没有这个类；debug 包有）。
+#  - `BtJniUtils` 是 JNI RegisterNatives 的绑定目标（按类名+签名），类名/签名被改同样全挂；
+#    此前只靠上一条 native member 规则侥幸保住，显式 keep 兜底。
+-keep class com.byd.ble.channel.utils.SignCheck { *; }
+-keep class com.byd.aeri.projectCore.bluetooth.btkey.codec.BtJniUtils { *; }
+
 # 桥 / 凭据 / 加密表：运行期按固定类名与常量形态使用，保守保留
 -keep class com.bydhooker.autostart.crypto.WbKeys { *; }
 -keep class com.bydhooker.autostart.crypto.WbTables { *; }

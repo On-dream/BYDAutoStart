@@ -512,6 +512,12 @@ object XposedServiceGate {
         m: com.bydhooker.autostart.ble.KeyMaterial,
         keyNoAlt: Int = -1,
     ) {
+        // ★ 2026-12-24（修 A）：清除凭据后，若仍有清除前发起的「自动取材料」在途，
+        //   回来时不得再把钥匙材料回灌进 remote prefs / SettingsState。集中在本入口挡。
+        if (!SettingsState.credPresent) {
+            EventLog.warn("BLE_DIRECT", "未授权状态（凭据已清除）→ 拒写 BLE 钥匙材料")
+            return
+        }
         val e = editor() ?: return
         val text = m.toText()
         val dk = m.dkHex ?: ""
@@ -1013,6 +1019,10 @@ object XposedServiceGate {
      * 清除凭据（`18` §5.5）：写 `cred.present=false` → 宿主 ModuleBridgeHost 检测后
      * CredentialVault.clear（Keystore + 私有文件）；本页移除其余 cred.* 明文键
      * （裁定 E 允许明码 + 仅本地，但不留无用明文）。
+     *
+     * ★ 2026-12-24（修 A）：BLE 钥匙材料（`bleDirectMaterial` / `bleDirectDk` / keyNo /
+     * keyNoAlt + 蓝牙侧 `ble_cfg.txt`）不在 `CRED_KEYS` 里，也必须随清除一并清掉；
+     * 否则「清除凭据」后 dk/pwd/手机号仍留在 remote prefs 与文件主通道里。
      */
     fun clearCredentials() {
         val ed = editor() ?: return
@@ -1025,8 +1035,20 @@ object XposedServiceGate {
         for (k in BridgeContract.CRED_KEYS) {
             if (k != BridgeContract.KEY_CRED_PRESENT) ed.remove(k)
         }
+        // ★ 2026-12-24（修 A）：BLE 钥匙材料（dk / pwd / 手机号 / keyNo）**不在** CRED_KEYS 里，
+        // 必须随「清除凭据」一并清掉 —— 否则凭据删了，remote prefs（明文）与蓝牙侧
+        // `ble_cfg.txt` 里还留着整份材料，用户以为已清除、实际仍可被读/被用。
+        ed.remove(BridgeContract.KEY_BLE_DIRECT_MATERIAL)
+        ed.remove(BridgeContract.KEY_BLE_DIRECT_DK)
+        ed.remove(BridgeContract.KEY_BLE_DIRECT_KEYNO)
+        ed.remove(BridgeContract.KEY_BLE_DIRECT_KEYNO_ALT)
         ed.putBoolean(BridgeContract.KEY_CRED_PRESENT, false)
         val ok = ed.commit()
+        // 内存镜像同步清空（否则后续任何 republish 会把旧材料又写进 prefs / ble_cfg.txt）
+        SettingsState.bleDirectMaterial = ""
+        SettingsState.bleDirectDk = ""
+        SettingsState.bleDirectKeyNo = 0
+        SettingsState.bleDirectKeyNoAlt = -1
         // 同步清模块侧那份（`docs/31` 双写后必须两边一起清，否则「清除」只清了一半）
         com.bydhooker.autostart.BydApp.moduleFilesDir?.let { dir ->
             try {
@@ -1055,6 +1077,26 @@ object XposedServiceGate {
             } catch (_: Throwable) {
             }
         }, "bydhooker-sys-clear").apply { isDaemon = true }.start()
+
+        // ★ 2026-12-24（修 A）：蓝牙侧 `ble_cfg.txt` 是 BLE 执行层的主通道
+        // （`BleLocalExec.refreshNow`：文件 cfgRev ≥ prefs 时整份采用文件）。
+        // 只删 remote prefs 不重写文件 ⇒ BT 侧下次刷新/冷启动仍从旧文件读回整份材料。
+        // 用**清空后的镜像**在主线程先生成文本（cfgRev=当下时间戳，大于旧文件），再后台立即落盘
+        // （不走 `requestBleConfigPublish` 的 600 ms 去抖，避免 clear 后短时间内仍读到旧文件）。
+        // 不更新 prefs 的 `bleCfgRev`：文件 rev 更大，BT 侧自然改选新文件，也避免覆盖并发的发布。
+        val bleText = buildBleConfigText(System.currentTimeMillis())
+        Thread({
+            try {
+                com.bydhooker.autostart.BydApp.appCtx?.let {
+                    com.bydhooker.autostart.core.SystemAssetPublisher.publishBleConfigOnly(it, bleText)
+                }
+            } catch (t: Throwable) {
+                com.bydhooker.autostart.core.EventLog.error(
+                    "BLE_CFG_PUBLISH_ERR",
+                    "清除凭据时重写 ble_cfg.txt 失败：" + t.javaClass.simpleName,
+                )
+            }
+        }, "bydhooker-ble-clear").apply { isDaemon = true }.start()
         SettingsState.credAutoPlate = ""   // 修复：此前漏清，导致车牌掩码仍残留（清除不工作现象）
         SettingsState.auth = AuthUi.NONE
         SettingsState.authFailReason = ""
