@@ -71,12 +71,60 @@ object Whitebox {
     fun aesDecrypt(input: ByteArray, keyHex: String, iv: ByteArray): ByteArray =
         CryptoTool.aesDecryptByteArr(input, keyHex, iv)
 
-    private fun extractTo(apkPath: String, out: File) {
+    /**
+     * 通用：把模块 APK 里的 so 解到**宿主 code_cache** 再 `System.load(绝对路径)`。
+     *
+     * 【为什么需要它】原厂造帧库 `libJniBtLib.so` 在蓝牙进程（`com.xiaomi.bluetooth`）里
+     * 用 `System.loadLibrary` 是找不到的 —— 那个 classLoader 的 nativeLibraryDir 指向
+     * 小米蓝牙自己的 lib 目录，不是模块 APK。这里复用 [ensureLoaded] 已验证过的路径③
+     * （P1-3 实测 13/13）：解出来用绝对路径 load，与宿主 UID 无关。
+     *
+     * 重复 `System.load` 同一路径是幂等的（dlopen 引用计数），所以调用方可放心重入。
+     *
+     * @return 加载成功的绝对路径；失败返回 null（调用方降级，绝不抛）
+     */
+    @Synchronized
+    fun ensureLib(soName: String, moduleApkPath: String?, hostDataDir: String?): String? {
+        if (moduleApkPath == null || hostDataDir == null) {
+            EventLog.warn("WHITEBOX", "ensureLib($soName)：缺模块 APK 路径或宿主数据目录")
+            return null
+        }
+        return try {
+            val dir = File(hostDataDir, "code_cache" + File.separator + "bydhooker")
+            val out = File(dir, soName)
+            dir.mkdirs()
+            if (!out.exists() || out.length() == 0L) {
+                extractEntry(moduleApkPath, "lib/arm64-v8a/$soName", out)
+            }
+            // ★ 2026-12-14（6.1.8）：Android 10+ W^X —— dlopen **拒载可写文件**。
+            //   实测每次装配都报 `Attempt to load writable file: .../code_cache/...so`，
+            //   此前全靠 `loadLibrary`（APK 内 mmap）兜底才没暴露；装完 APK 不重启蓝牙
+            //   进程时兜底会碎（旧安装目录被删、classloader 指向失效路径）。
+            //   解出的副本必须**先去掉写权限再 load**；旧版本留下的可写残留也补一次。
+            if (out.canWrite() && !out.setReadOnly()) {
+                throw IllegalStateException("SoChmodFailed:" + out.absolutePath)
+            }
+            System.load(out.absolutePath)
+            EventLog.info("WHITEBOX", "$soName 经宿主 code_cache 加载成功")
+            out.absolutePath
+        } catch (t: Throwable) {
+            EventLog.warn("WHITEBOX", "$soName 加载失败：" + t.javaClass.simpleName + "|" + t.message)
+            null
+        }
+    }
+
+    private fun extractTo(apkPath: String, out: File) = extractEntry(apkPath, SO_ENTRY, out)
+
+    private fun extractEntry(apkPath: String, entry: String, out: File) {
+        // 覆盖前先恢复写权限：6.1.8 起解出的副本是**只读**的，直接覆盖会 EACCES。
+        if (out.exists()) out.setWritable(true)
         java.util.zip.ZipFile(apkPath).use { zf ->
-            val e = zf.getEntry(SO_ENTRY) ?: throw IllegalStateException("SoEntryMissing")
+            val e = zf.getEntry(entry) ?: throw IllegalStateException("SoEntryMissing:$entry")
             zf.getInputStream(e).use { ins ->
                 out.outputStream().use { fos -> ins.copyTo(fos) }
             }
         }
+        // W^X：写出即可写，必须立即去写权限，否则 System.load 必被拒（Android 10+）。
+        out.setReadOnly()
     }
 }

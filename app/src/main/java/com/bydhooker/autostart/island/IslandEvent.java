@@ -156,6 +156,9 @@ public final class IslandEvent {
         }
         if (failKind != null) {
             b.putString(K_FAIL_KIND, failKind);
+        } else if (TYPE_LOCK_REPORT.equals(type)) {
+            // 6.1.34：LOCK_REPORT 必须显式写 K_FAIL_KIND —— 成功=空串；不写则接收端缺省按失败读。
+            b.putString(K_FAIL_KIND, "");
         }
         return b;
     }

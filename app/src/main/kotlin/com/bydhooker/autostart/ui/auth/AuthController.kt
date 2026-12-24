@@ -104,6 +104,8 @@ class AuthController {
         // UI 立即回填（原实现只写 prefs 不更新本页状态 → 车型/车牌显示 — 直到重进页面）
         SettingsState.credAutoType = cred[BridgeContract.KEY_CRED_AUTO_TYPE] ?: ""
         SettingsState.credAutoPlate = cred[BridgeContract.KEY_CRED_AUTO_PLATE] ?: ""
+        // 6.2.4（方案 B）：刚拿到凭据，若 BLE 总开关已开且缺钥匙材料，立即后台补一次
+        com.bydhooker.autostart.ble.direct.BleMaterialSync.ensureAsync("授权完成", force = true)
     }
 
     /** 单例执行器：cancel() 必须能取消**进行中的**轮询线程（每次新建会失联旧线程）。 */

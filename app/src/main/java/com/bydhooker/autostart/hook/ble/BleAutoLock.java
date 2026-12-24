@@ -176,6 +176,22 @@ public final class BleAutoLock {
         sAttempted.set(false);
     }
 
+    /**
+     * **登记本会话已发起落锁**（6.1.22）：本地落锁帧已发出、或云端兜底已受理时调用。
+     *
+     * 【为什么必须登记】[fire] 会在走 [BleLocalExec.onLeaveCar] 前置 `sAttempted`，但
+     * 本地离开确认（探针确认离开）与云端兜底 `lockViaCloud` 都绕过了 [fire]：
+     * 前者收尾断开触发 [rearm]（20 s），后者同理 —— 到点后 `sAttempted` 仍是 false，
+     * 于是又走一遍 `onLeaveCar` 再发一次 LOCKDOOR（12-16 07:48 实测两次）。
+     * 登记后连待发的断帧计时一起撤销；下一次 [onUnlocked] 再复位（一次会话最多锁一次）。
+     */
+    public static void markAttempted(final String why) {
+        cancel();
+        if (sAttempted.compareAndSet(false, true)) {
+            EventLog.INSTANCE.debug("BLE_LOCK_TICK", "登记本会话已发起落锁（不再重复）|" + why);
+        }
+    }
+
     private static boolean enabled() {
         return ConfigStore.INSTANCE.getBleEnabled() && ConfigStore.INSTANCE.getBleAutoLock();
     }
@@ -226,8 +242,43 @@ public final class BleAutoLock {
 
         if (!on || attempted) return;
         if (last == 0L) return;
-        if (gap < BridgeContract.BLE_LOCK_GAP_MS) return;
+        if (gap < BridgeContract.BLE_LOCK_GAP_MS) {
+            // ★★ 2026-12-14（两次实车都没落锁的根因）：**必须自己续命**。
+            //
+            // 原来这里是 `return` —— 而重新武装只有两个入口：`onUnlocked()`（一次）与
+            // `onFrameSeen()`（**只有广播帧**才调）。车机被连上后会停播（docs/110 §9.1 实测
+            // 连接后广播 0 条），人走远后更不会有帧 ⇒ 这个一次性任务一旦"提前到点"
+            // （gap<20 s，连接态下必然如此），就**永久失效**，之后不管多久没有信号都不会兜底。
+            // 现场：12:28:49 到点(gap=363ms) 之后整段日志再无 BLE_LOCK_TICK，人到公司也没锁。
+            long next = BridgeContract.BLE_LOCK_GAP_MS - gap;
+            if (next < 1_000L) next = 1_000L;
+            EventLog.INSTANCE.debug("BLE_LOCK_TICK",
+                    "未到门槛（gap=" + gap + "ms）→ " + next + "ms 后复查（不再依赖广播帧续命）");
+            scheduleAt(next, BleAutoLock::onIdleTimeout);
+            return;
+        }
         fire("断帧 " + (gap / 1000) + " s ≥ " + (BridgeContract.BLE_LOCK_GAP_MS / 1000) + " s");
+    }
+
+    /**
+     * **重新武装**断帧计时（2026-12-14）：会话断开时调。
+     *
+     * 【为什么单独一个方法】连接期间车机停播，`onFrameSeen()` 没有机会被调用；
+     * 会话一断、人走远，就没有任何东西能把这个一次性任务排上。断开的那一刻是最后一个
+     * 可靠时机，所以由会话层显式叫一次，并留痕（否则"为什么没锁"又只能靠猜）。
+     */
+    public static void rearm(String why) {
+        if (!enabled()) {
+            EventLog.INSTANCE.debug("BLE_LOCK_TICK", "重新武装跳过（开关关）|" + why);
+            return;
+        }
+        if (sAttempted.get()) {
+            EventLog.INSTANCE.debug("BLE_LOCK_TICK", "重新武装跳过（本会话已尝试过）|" + why);
+            return;
+        }
+        EventLog.INSTANCE.debug("BLE_LOCK_TICK",
+                "重新武装断帧计时（" + (BridgeContract.BLE_LOCK_GAP_MS / 1000) + "s）|" + why);
+        schedule();
     }
 
     private static void fire(String why) {
@@ -236,19 +287,9 @@ public final class BleAutoLock {
             return;
         }
 
-        // 本进程没有活会话 ⇒ 绝不是我该锁的车（docs/50「只锁本模块开启的会话」）。
-        // 注意"会话"含**命中被 pg 拦下、根本没解锁**那种（2026-12-07，见 onUnlockWithheld）：
-        // 那种情况仍然要能落锁，锁不锁由落锁侧 pg 门禁当场复核。
-        //
-        // ⚠️ 2026-12-08（docs/83）：这一条曾是**静默 return**，把"配置变更误清会话"伪装成
-        // "什么都没发生"，实车查了两轮才定位。以后任何一条挡下都必须留痕。
-        if (sUnlockedAtMs == 0L) {
-            EventLog.INSTANCE.info("BLE_LOCK_SKIP",
-                    "本进程无解锁会话（sUnlockedAtMs=0）⇒ 不落锁|" + why);
-            return;
-        }
-
-        // 4.9.4 A：解锁后窗口期内不落锁（docs/54）
+        // ★ 6.1.27（用户口径）：删除「只锁本模块开过会话的车」闸门 —— 是否真落锁只由
+        //   落锁门禁（车速/上电状态）决定；这里只保留 [sAttempted] 去重（一次离开只锁一次）。
+        // 4.9.4 A：解锁后安静期（固定 30 s，与状态机同源）内不落锁（docs/54）
         final long remain = suppressRemainMs();
         if (remain > 0L) {
             final long win = suppressMs();
@@ -303,15 +344,9 @@ public final class BleAutoLock {
                 + (BridgeContract.BLE_LOCK_GAP_MS / 1000) + " s");
     }
 
-    /** 抑制窗口长度 = 开门上电的窗口期（默认 60 s）。取不到就当 60 s。 */
+    /** 抑制窗口长度 = 解锁安静期（6.1.27 固定 30 s）。 */
     private static long suppressMs() {
-        int sec = 0;
-        try {
-            sec = ConfigStore.INSTANCE.getWindowSeconds();
-        } catch (Throwable ignored) {
-        }
-        if (sec <= 0) sec = 60;
-        return sec * 1000L;
+        return BridgeContract.BLE_UNLOCK_QUIET_MS;
     }
 
     /** 还要抑制多久（0 = 不在抑制期）。{@code sUnlockedAtMs == 0} 表示本进程还没解锁过。 */

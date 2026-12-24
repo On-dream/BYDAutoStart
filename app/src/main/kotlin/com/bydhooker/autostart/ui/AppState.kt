@@ -93,6 +93,28 @@ object SettingsState {
      */
     var bleCarBtMac: String by mutableStateOf("")
 
+    // ---- BLE 本地直连（6.0.0，`docs/109`）----
+    /** 车钥匙 dk（32 位 hex）。空 = 没有材料，直连不接管。 */
+    var bleDirectDk: String by mutableStateOf("")
+    var bleDirectKeyNo: Int by mutableStateOf(0)
+    /** 备选 keyNo；-1 = 未设置。 */
+    var bleDirectKeyNoAlt: Int by mutableStateOf(-1)
+    /** 字节语义档案文本（`BleCalibration.toText()`）。空 = 保守模式。 */
+    var bleDirectCalib: String by mutableStateOf("")
+    /** 完整钥匙材料文本（`KeyMaterial.toText()`）。空 = 没取过。 */
+    var bleDirectMaterial: String by mutableStateOf("")
+
+    /** BLE 云端链路禁用（直连实测防污染）。true = 命中/离车不再发云端控车。 */
+
+    // ---- 靠近解锁：预热建连 + 连接态判据（`docs/110`，2026-12-13）----
+
+    // 6.3.10（docs/135）：离开触发阈值 A 去滑块/去配置，固定 = 落锁阈值 + 10 dB（BleConfig 推导）。
+
+    /** 开门检测窗口（秒）。目前只落配置，不单独上屏（与"开门上电"的窗口期同源）。 */
+    var bleDoorWindowSec: Int by mutableStateOf(
+        com.bydhooker.autostart.bridge.BridgeContract.DEF_BLE_DOOR_WINDOW_SEC,
+    )
+
     /**
      * 蓝牙扩展侧 Hook 是否已就绪（读 `com.xiaomi.bluetooth` 私有目录里的标记文件）。
      *
@@ -157,6 +179,17 @@ object SettingsState {
      * 未就绪时开关仍可打开（写配置），但要如实告诉用户「重启后才生效」。
      */
     var tripleHookReady: Boolean by mutableStateOf(false)
+
+    /**
+     * 三击解锁后是否自动上电（`docs/125`，6.3.0 与 APP 方案剥离）。
+     *
+     * 默认 true / M1，与旧版「跟随 APP 解锁自动上电」的默认值一致；存量首次读取时
+     * `XposedServiceGate.loadInto()` 会按当时 APP 的 `enabled/mode` 一次性继承写入。
+     */
+    var tripleAutoPower: Boolean by mutableStateOf(true)
+
+    /** 三击自动上电模式：`M1` 开门上电 / `M2` 解锁上电（独立于 APP 的 [mode]）。 */
+    var triplePowerMode: String by mutableStateOf("M1")
 
     /**
      * 刷新三击状态。
@@ -335,6 +368,15 @@ fun modeAndParamsEditable(): Boolean =
  */
 fun nfcModeEditable(): Boolean =
     SettingsState.bridgeAvailable && SettingsState.nfcEnabled && SettingsState.credPresent
+
+/**
+ * 三击方案的模式单选是否可编辑（`docs/125`）。
+ *
+ * 只看三击自己的开关 [SettingsState.tripleAutoPower]，**不看 APP 方案的 `enabled`**
+ * —— 两套已剥离；桥不可用或未授权时仍禁用。
+ */
+fun triplePowerEditable(): Boolean =
+    SettingsState.bridgeAvailable && SettingsState.tripleAutoPower && SettingsState.credPresent
 
 /**
  * 「NFC 触发卡」卡是否可编辑。

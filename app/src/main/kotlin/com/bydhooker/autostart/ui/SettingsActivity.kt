@@ -14,6 +14,7 @@ import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -25,15 +26,20 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.zIndex
 import androidx.core.view.WindowCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import androidx.navigationevent.compose.LocalNavigationEventDispatcherOwner
 import androidx.navigationevent.compose.rememberNavigationEventDispatcherOwner
+import com.bydhooker.autostart.data.RootShell
 import com.bydhooker.autostart.data.XposedServiceGate
 import com.bydhooker.autostart.ui.liquid.IosLiquidGlassNavigationBar
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import top.yukonga.miuix.kmp.basic.MiuixScrollBehavior
@@ -44,16 +50,22 @@ import top.yukonga.miuix.kmp.blur.layerBackdrop
 import top.yukonga.miuix.kmp.blur.rememberLayerBackdrop
 import top.yukonga.miuix.kmp.glass.GlassTopAppBar
 import top.yukonga.miuix.kmp.glass.GlassTopAppBarDefaults
+import top.yukonga.miuix.kmp.glass.rememberGlassPopupAnchor
 import top.yukonga.miuix.kmp.icon.MiuixIcons
-import top.yukonga.miuix.kmp.icon.extended.Settings
+import top.yukonga.miuix.kmp.icon.symbol.Settings
 import top.yukonga.miuix.kmp.material.isRuntimeShaderSupported
 import top.yukonga.miuix.kmp.nav.core.NavDisplay
 import top.yukonga.miuix.kmp.nav.core.rememberNavBackStack
+import top.yukonga.miuix.kmp.symbol.toImageVector
 import top.yukonga.miuix.kmp.theme.ColorSchemeMode
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 import top.yukonga.miuix.kmp.theme.ThemeController
 import top.yukonga.miuix.kmp.theme.defaultTextStyles
 import top.yukonga.miuix.kmp.utils.springAnimateToPage
+
+/** miuix rc06：底栏「设置」齿轮由旧 `MiuixIcons.Settings`（icon.extended）改为
+ *  `MiuixIcons.Symbol.Settings`（miuix-icons-symbol），`NavigationItem.icon` 仍要 ImageVector。 */
+private val icSettings by lazy { MiuixIcons.Symbol.Settings.toImageVector() }
 
 /**
  * 设置页（模块 App 进程；架构 A：本页直接写 remote prefs，授权流程在本页执行）。
@@ -203,6 +215,8 @@ class SettingsActivity : ComponentActivity() {
         SettingsState.reloadTripleState()
         // BLE Hook 就绪标记（`docs/46` §8）：读蓝牙进程私有目录，需要 root，故异步
         SettingsState.reloadBleHookState()
+        // 6.2.4（方案 B）：回前台补一次钥匙材料检查（缺材料才联网，带冷却）
+        com.bydhooker.autostart.ble.direct.BleMaterialSync.ensureAsync("回到前台")
     }
 
     /**
@@ -351,6 +365,9 @@ class SettingsActivity : ComponentActivity() {
         // `pagerState.currentPage`（Compose State 自动重组，天然双向同步）。
         val pagerState = rememberPagerState(initialPage = 0, pageCount = { 4 })
         val pageScope = rememberCoroutineScope()
+        // 顶栏右上角「系统操作」按钮 + 玻璃菜单（2026-12-20；只在设置页右上角显示，见 SystemOpsMenu.kt）。
+        var showSystemOps by remember { mutableStateOf(false) }
+        val systemOpsAnchor = rememberGlassPopupAnchor()
         // 【2026-11-21 底栏选中索引：自己维护，解决「跨页抽搐」又不破坏渲染】
         //
         // 两个都不能直接用：
@@ -369,6 +386,9 @@ class SettingsActivity : ComponentActivity() {
         // 【2026-11-21 修正】原先写成「isScrollInProgress 为 true 就不更新」，
         // 导致球在整个滑动过程中纹丝不动，要等滑完才跳 —— 用户反馈「不跟手」。
         var isNavigating by remember { mutableStateOf(false) }
+        // 【2026-12-18 修「连点底栏指示球跳动」】记最新一次点击导航的 job：
+        // 连点时后一次点击会取消前一次（见 onItemClick），前一次的 finally 不得再写共享状态。
+        var navJob by remember { mutableStateOf<Job?>(null) }
         LaunchedEffect(pagerState.currentPage) {
             if (!isNavigating) barIndex = pagerState.currentPage
         }
@@ -387,11 +407,23 @@ class SettingsActivity : ComponentActivity() {
         // 后者在 fling 过程中可能还会抖一下（官方文档语义如此）。
         LaunchedEffect(pagerState.isScrollInProgress) {
             if (pagerState.isScrollInProgress) return@LaunchedEffect
+            // 【2026-12-18】连点时旧 navJob 被取消、新 scroll 尚未接管的间隙里
+            // isScrollInProgress 可能短暂为 false —— 有导航 job 在跑时交给它的 finally 收尾，
+            // 这里不要抢写（否则又会出现「旧 settledPage 覆盖新目标」的跳动）。
+            if (navJob?.isActive == true) return@LaunchedEffect
             isNavigating = false
             barIndex = pagerState.settledPage
         }
         // Step 1 骨架：0.9.4 原生折叠大标题滚动行为（skill usage-patterns.md:72）。
-        val scrollBehavior = MiuixScrollBehavior()
+        //
+        // 【2026-12-18 修「切页后顶栏模糊丢失」】原来 4 个 Tab 共用**同一份** scrollBehavior：
+        // 它的 contentOffset / heightOffset 是「某个页面上次滚动」的残留，而各页 LazyColumn 的
+        // 滚动位置各自独立。于是「已滚动的页 → 在顶部的页（状态被带回 0）→ 再切回已滚动的页」时，
+        // state 仍按 0 算 ⇒ isContentScrolled=false、collapsedFraction=0 ⇒ GlassTopAppBar
+        // 不画 band、不做 progressive blur，标题直接压在内容上（用户真机截图复现）。
+        // 修法：按页独立 —— 每个 Tab 一份 behavior（nestedScroll 挂在 pager 内各页自己的容器上），
+        // 顶栏跟随 `pagerState.targetPage` 对应的那一份（切页瞬间即切到目标页，与标题同口径）。
+        val scrollBehaviors = List(4) { MiuixScrollBehavior() }
         // 三个 Tab 标题（Step 2G：第三个 Tab 由「授权管理」更名为「设置」；
         //  Step 2L 2026-11-10 用户拍板：大标题「自动上电」→「首页」、「事件日志」→「日志」，
         //  与底栏标签一致）。
@@ -409,14 +441,14 @@ class SettingsActivity : ComponentActivity() {
         // 2026-11-25：底栏由三项扩到四项（首页 / BLE / 日志 / 设置，`docs/46` §8），
         // BLE 插在 index 1 —— 排在「首页」之后、「日志」之前，因为它是与首页同级的**触发源**页面，
         // 而「日志/设置」是工具页。索引必须与 navItems 顺序严格一致。
-        val appBarTitle = when (pagerState.targetPage) {
-            0 -> "首页"
-            // 2026-11-25 用户指定：顶栏标成「实验性」，底栏仍保持短标签「BLE」（底栏放不下长文案）
-            // 2026-11-29 用户指定：顶栏文案改为「BLE解锁(实验性)」，明确这一页是「解锁」而不是泛 BLE 设置。
-            1 -> "BLE解锁(实验性)"
-            2 -> "日志"
-            else -> "设置"
-        }
+        //
+        // 【2026-12-18 性能：切页掉帧】`pagerState.targetPage` 底层读 `currentPageOffsetFraction`
+        // （翻页时每帧都变）。此前在 MainEntry 组合里直接读它两次 ⇒ 翻页 spring 每一帧都重组整个
+        // MainEntry（暖态实测 75 帧里 20 帧 >17ms、组合同步 10~20ms/帧）。
+        // 改：① 包成 derivedStateOf —— 只在「目标页整数变化」时通知（一跳最多 2~3 次）；
+        //     ② 标题与 per-page scrollBehavior 都只在 topBar lambda（独立重组作用域）里读，
+        //        目标页变化只重组顶栏，牵动不到 Scaffold / pager / 底栏。
+        val targetPage by remember { derivedStateOf { pagerState.targetPage } }
         // Step 2D 问题 1：系统状态栏 / 导航栏**图标明暗**运行时兜底（详见同文件
         // SystemBarIconAppearance 的注释）。主题侧（values/ + values-night/）已显式声明
         // windowLightStatusBar / windowLightNavigationBar，这里再在运行时写一次
@@ -466,9 +498,24 @@ class SettingsActivity : ComponentActivity() {
                 // `bandBrush` 也必须显式给：官方传的是 `bandBrush(surfaceColor)`，
                 // 这是那层从页面色渐隐到透明的带子；不传会落到别的默认值，观感不一致。
                 val surfaceColor = pageBackgroundColor()
+                // 【2026-12-18 性能】title / 滚动态都在 topBar 自己的重组作用域里算：
+                //  · targetPage 用 derivedStateOf 包过，翻页只在跨过目标页时重组顶栏（不再每帧重组 MainEntry）；
+                //  · isContentScrolled 只关心是否越过 -1f 阈值，用 derivedStateOf 防滚动时每个像素都重组顶栏。
+                val activeScrollBehavior = scrollBehaviors[targetPage.coerceIn(0, 3)]
+                val appBarTitle = when (targetPage) {
+                    0 -> "首页"
+                    // 2026-11-25 用户指定：顶栏标成「实验性」，底栏仍保持短标签「BLE」（底栏放不下长文案）
+                    // 2026-11-29 用户指定：顶栏文案改为「BLE解锁(实验性)」，明确这一页是「解锁」而不是泛 BLE 设置。
+                    1 -> "BLE解锁(实验性)"
+                    2 -> "日志"
+                    else -> "设置"
+                }
+                val isContentScrolled by remember(activeScrollBehavior) {
+                    derivedStateOf { activeScrollBehavior.state.contentOffset < -1f }
+                }
                 GlassTopAppBar(
                     title = appBarTitle,
-                    isContentScrolled = scrollBehavior.state.contentOffset < -1f,
+                    isContentScrolled = isContentScrolled,
                     modifier = Modifier.fillMaxWidth(),
                     expandable = true,
                     progressiveBlur = true,
@@ -476,21 +523,30 @@ class SettingsActivity : ComponentActivity() {
                     bandBrush = GlassTopAppBarDefaults.bandBrush(surfaceColor),
                     largeTitle = appBarTitle,
                     subtitle = "",
-                    scrollBehavior = scrollBehavior,
+                    scrollBehavior = activeScrollBehavior,
                     navigationIcon = {},
-                    actions = {},
+                    actions = {
+                        // 2026-12-20：设置页（第 4 页）右上角电源按钮（KernelSU 管理器同款）；
+                        // 其余 Tab 的右上角保持空。
+                        if (targetPage == 3) {
+                            SystemOpsButton(
+                                anchor = systemOpsAnchor,
+                                onClick = { showSystemOps = !showSystemOps },
+                            )
+                        }
+                    },
                 )
             },
         ) { padding ->
             // 外层 Box：`了解本APP` 二级页与弹窗都与录制区**同级**（不参与录制）。
             Box(Modifier.fillMaxSize()) {
                 // 录制区：只录「页面内容 + 不透明页面底色」。
-                // nestedScroll 挂在录制区最外层 —— 滚动 delta 上抛给顶栏折叠，
-                // 同时 `layerBackdrop` 录到的是实时滚动内容（玻璃顶栏才看得到内容穿透）。
+                // 【2026-12-18】nestedScroll 不再挂这里（共享一份 state 正是「切页顶栏模糊丢失」的根源），
+                // 改挂到 pager 内每一页自己的容器上（见下），各页滚动只驱动各自的 scrollBehavior；
+                // `layerBackdrop` 录到的仍是实时滚动内容（玻璃顶栏才看得到内容穿透）。
                 Box(
                     Modifier
                         .fillMaxSize()
-                        .nestedScroll(scrollBehavior.nestedScrollConnection)
                         .layerBackdrop(backdrop)
                         .background(pageBackgroundColor()),
                 ) {
@@ -501,19 +557,31 @@ class SettingsActivity : ComponentActivity() {
                         // 默认是 `CenterVertically`，内容不足一屏时整页被**垂直居中**。
                         // 显式改 Top 后内容恒贴顶（真机实证过：日志页无事件时小标题会跑到屏幕中间）。
                         verticalAlignment = Alignment.Top,
-                        // 三页常驻：切回时保留各页 LazyColumn 的滚动位置，滑动也更顺。
-                        beyondViewportPageCount = 2,
+                        // 四页常驻：切回时保留各页 LazyColumn 的滚动位置，滑动也更顺。
+                        // 【2026-12-18 性能：冷启动后首次切页卡顿】原来是 2 —— 冷启动只组合 0/1/2 页，
+                        // 设置页（第 4 页）要到首次翻页 `currentPage` 过半（越过 0.5）时才被纳入
+                        // 组合窗口，于是**第一次点底栏的 spring 动画中途**首次组合 SettingsTab
+                        // （实测同步 78~129ms → 掉帧）。改成 3：冷启动一次把四页都组合好，把成本
+                        // 移到启动首帧之前，首次点底栏不再触发首次组合。
+                        beyondViewportPageCount = 3,
                     ) { page ->
                         // topInset（2026-11-21 新增）：内容**延伸到顶栏下方**，首项从顶栏底面开始。
                         // 这样滚动时内容会从顶栏后面穿过，玻璃顶栏才采得到真实内容；
                         // 若像旧版那样把内容排在顶栏下方（不重叠），玻璃采样到的只有纯页面底色。
                         // 用动态 padding 不会造成可见跳动：折叠时用户已滚离首项。
                         val topInset = padding.calculateTopPadding()
-                        when (page) {
-                            0 -> HomeTab(topInset = topInset)
-                            1 -> BleTab(topInset = topInset)
-                            2 -> LogTab(topInset = topInset)
-                            else -> SettingsTab(topInset = topInset)
+                        // 2026-12-18：滚动 delta 只上抛给本页自己的 behavior（顶栏折叠按页独立）。
+                        Box(
+                            Modifier
+                                .fillMaxSize()
+                                .nestedScroll(scrollBehaviors[page].nestedScrollConnection),
+                        ) {
+                            when (page) {
+                                0 -> HomeTab(topInset = topInset)
+                                1 -> BleTab(topInset = topInset)
+                                2 -> LogTab(topInset = topInset)
+                                else -> SettingsTab(topInset = topInset)
+                            }
                         }
                     }
                 }
@@ -568,15 +636,26 @@ class SettingsActivity : ComponentActivity() {
                         // 官方 animateToPage 同款：先立即锁定目标 + 置导航标志，再驱动 Pager。
                         isNavigating = true
                         barIndex = index
-                        pageScope.launch {
+                        // 【2026-12-18 修「连点底栏（首页/设置来回点）选择球异常跳动」】
+                        // 复现：上一次 springAnimateToPage 还没跑完就点下一个 tab。
+                        // 根因：新一次 `pagerState.scroll(MutatePriority.UserInput)` 会把旧的同优先级
+                        // scroll 取消 → 旧协程的 finally 立刻执行，把 isNavigating=false、barIndex=
+                        // 旧 settledPage 写回（覆盖本次刚设的 barIndex=index）。随后
+                        // LaunchedEffect(currentPage) 因 isNavigating=false 跟着中间页 2→1→0 逐页
+                        // 改 barIndex，每改一次又触发底栏 animateToValue 重定目标 → 指示球来回乱跳。
+                        // （真机日志实证：点设置→100ms 内点首页，出现 spring finish settledPage=3
+                        //   + animateToValue target=2/1/0 + bar compose selectedIndex=2/1/0。）
+                        // 修：显式取消上一个 job；finally 只在**自身未被取消**时收尾
+                        // （isActive=true：正常结束，或被用户手势打断但 job 未被取消，照旧解锁对齐）。
+                        navJob?.cancel()
+                        navJob = pageScope.launch {
                             try {
                                 pagerState.springAnimateToPage(index)
                             } finally {
-                                // 动画正常结束、或**被用户手势打断而抛 CancellationException**，
-                                // 两种情况都必须解锁；否则 isNavigating 会永久为 true，
-                                // 之后所有滑动都不再更新底栏（2026-11-26 修的正是这个竞态）。
-                                isNavigating = false
-                                barIndex = pagerState.settledPage
+                                if (isActive) {
+                                    isNavigating = false
+                                    barIndex = pagerState.settledPage
+                                }
                             }
                         }
                     },
@@ -608,6 +687,46 @@ class SettingsActivity : ComponentActivity() {
             }
         }
 
+        // 「系统操作」玻璃下拉菜单浮层（2026-12-20）。放在 Scaffold **之后** → 晚绘制在最上层
+        // （官方 example 用同层的 TopLayer 同理）：不被顶栏/底栏裁剪，遮罩也盖住底栏与弹窗。
+        Box(Modifier.fillMaxSize().zIndex(1f)) {
+            SystemOpsMenu(
+                show = showSystemOps,
+                onDismissRequest = { showSystemOps = false },
+                anchor = systemOpsAnchor,
+                backdrop = backdrop,
+                onOp = { op ->
+                    // 选中即执行：root 命令走 RootShell（IO 线程），与旧 BLE 页重启蓝牙按钮同一口径；
+                    // 成功后按操作等新进程/注入起来再刷页面状态，最后 Toast 如实报结果。
+                    pageScope.launch {
+                        val cmd = op.command()
+                        val ok = withContext(Dispatchers.IO) {
+                            try {
+                                RootShell.execOk(
+                                    cmd,
+                                    timeoutSec = if (op == SystemOp.RestartTsm) 12L else 8L,
+                                )
+                            } catch (_: Throwable) {
+                                false
+                            }
+                        }
+                        if (ok) {
+                            if (op.settleMs > 0L) delay(op.settleMs)
+                            when (op) {
+                                SystemOp.RestartBluetooth -> SettingsState.reloadBleHookState()
+                                SystemOp.RestartTsm -> SettingsState.reloadNfcLocal()
+                                else -> Unit
+                            }
+                        }
+                        android.widget.Toast.makeText(
+                            this@SettingsActivity,
+                            if (ok) "已执行：${op.label}" else "执行失败：${op.label}（请确认已授予 root）",
+                            android.widget.Toast.LENGTH_SHORT,
+                        ).show()
+                    }
+                },
+            )
+        }
         }
     }
 
@@ -624,8 +743,8 @@ class SettingsActivity : ComponentActivity() {
         // 2026-11-25（docs/46）：BLE 作为第二个一级目的地，图标自绘（miuix 扩展集无蓝牙图形）
         NavigationItem(label = "BLE", icon = BhIcons.ble),
         NavigationItem(label = "日志", icon = BhIcons.log),
-        // 官方 miuix-icons 扩展集齿轮（Regular 字重）。
-        NavigationItem(label = "设置", icon = MiuixIcons.Settings),
+        // miuix-icons-symbol 的齿轮（Symbol.Settings 物化为 ImageVector，见文件头 icSettings）。
+        NavigationItem(label = "设置", icon = icSettings),
     )
 
     /**

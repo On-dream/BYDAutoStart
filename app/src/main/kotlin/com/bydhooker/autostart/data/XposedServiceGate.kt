@@ -1,6 +1,7 @@
 package com.bydhooker.autostart.data
 
 import android.content.SharedPreferences
+import com.bydhooker.autostart.ble.KeyMaterial
 import com.bydhooker.autostart.bridge.BridgeContract
 import com.bydhooker.autostart.core.EventLog
 import com.bydhooker.autostart.ui.AuthUi
@@ -123,6 +124,36 @@ object XposedServiceGate {
         SettingsState.nfcSelectedAid = (all[BridgeContract.KEY_NFC_SELECTED_AID] as? String) ?: ""
         SettingsState.nfcSelectedCid = (all[BridgeContract.KEY_NFC_SELECTED_CID] as? String) ?: ""
         SettingsState.nfcSelectedName = (all[BridgeContract.KEY_NFC_SELECTED_NAME] as? String) ?: ""
+        // 三击自动上电（`docs/125`，6.3.0）：与 APP 方案剥离。
+        // 存量升级：两个键都不存在时，按「APP 当时的 enabled/mode」一次性继承并写回，
+        // 让升级瞬间三击行为与旧版完全一致；之后 UI 改任一边互不影响。
+        val hasTripleAutoPower = all.containsKey(BridgeContract.KEY_TRIPLE_AUTO_POWER)
+        val hasTriplePowerMode = all.containsKey(BridgeContract.KEY_TRIPLE_POWER_MODE)
+        var inheritedTriple: Pair<Boolean, String>? = null
+        if (!hasTripleAutoPower && !hasTriplePowerMode) {
+            val inheritedOn = (all[BridgeContract.KEY_ENABLED] as? Boolean) ?: true
+            val inheritedMode =
+                (all[BridgeContract.KEY_MODE] as? String)?.takeIf { it.isNotEmpty() } ?: "M1"
+            SettingsState.tripleAutoPower = inheritedOn
+            SettingsState.triplePowerMode = inheritedMode
+            inheritedTriple = inheritedOn to inheritedMode
+            try {
+                prefs.edit()
+                    .putBoolean(BridgeContract.KEY_TRIPLE_AUTO_POWER, inheritedOn)
+                    .putString(BridgeContract.KEY_TRIPLE_POWER_MODE, inheritedMode)
+                    .commit()
+            } catch (_: Throwable) {
+            }
+            EventLog.info(
+                "CONFIG",
+                "三击上电配置迁移：继承 APP 配置 tripleAutoPower=$inheritedOn|triplePowerMode=$inheritedMode",
+            )
+        } else {
+            SettingsState.tripleAutoPower =
+                all[BridgeContract.KEY_TRIPLE_AUTO_POWER] as? Boolean ?: true
+            SettingsState.triplePowerMode =
+                (all[BridgeContract.KEY_TRIPLE_POWER_MODE] as? String)?.takeIf { it.isNotEmpty() } ?: "M1"
+        }
         // BLE 方案（`docs/46` §7）：默认关 / 自动上电关 / M1 / 口袋与夜间关
         SettingsState.bleEnabled = all[BridgeContract.KEY_BLE_ENABLED] as? Boolean ?: false
         SettingsState.bleAutoPower = all[BridgeContract.KEY_BLE_AUTO_POWER] as? Boolean ?: false
@@ -150,14 +181,64 @@ object XposedServiceGate {
         SettingsState.bleMac = (all[BridgeContract.KEY_BLE_MAC] as? String) ?: ""
         SettingsState.bleName = (all[BridgeContract.KEY_BLE_NAME] as? String) ?: ""
         SettingsState.bleCarBtMac = (all[BridgeContract.KEY_BLE_CAR_BT_MAC] as? String) ?: ""
+        // BLE 本地直连（`docs/109`）
+        SettingsState.bleDirectDk = (all[BridgeContract.KEY_BLE_DIRECT_DK] as? String) ?: ""
+        SettingsState.bleDirectKeyNo = (all[BridgeContract.KEY_BLE_DIRECT_KEYNO] as? Number)?.toInt() ?: 0
+        SettingsState.bleDirectKeyNoAlt =
+            (all[BridgeContract.KEY_BLE_DIRECT_KEYNO_ALT] as? Number)?.toInt() ?: -1
+        SettingsState.bleDirectCalib = (all[BridgeContract.KEY_BLE_DIRECT_CALIB] as? String) ?: ""
+        SettingsState.bleDirectMaterial = (all[BridgeContract.KEY_BLE_DIRECT_MATERIAL] as? String) ?: ""
+        // 存量升级 / 授权材料先到：`bleMac` 为空时默认采用授权材料里的车机 MAC
+        // （qinl 口径：bluetoothMacAddress 是协议权威值，未绑定时直接写 BLE_TARGET_MAC）。
+        val adopted = adoptAuthorizedBleTarget()
+        if (adopted != null) {
+            try {
+                prefs.edit()
+                    .putString(BridgeContract.KEY_BLE_MAC, adopted.first)
+                    .putString(BridgeContract.KEY_BLE_NAME, adopted.second)
+                    .commit()
+            } catch (_: Throwable) {
+            }
+            EventLog.info(
+                "CONFIG",
+                "授权材料含车机 MAC → 默认作为「选择车辆BLE」目标|mac=" + adopted.first +
+                    "|name=" + adopted.second + "（bleMac 原为空，未覆盖用户手选）",
+            )
+        }
+        // 靠近解锁：预热建连 + 连接态判据（`docs/110`）
+        SettingsState.bleDoorWindowSec =
+            (all[BridgeContract.KEY_BLE_DOOR_WINDOW] as? Number)?.toInt()
+                ?: BridgeContract.DEF_BLE_DOOR_WINDOW_SEC
         // Hook 三层与卡列表存于本 App 私有 SP（NfcLocalState），不在 remote prefs 里
         SettingsState.reloadNfcLocal()
         // 配置也回填一份到 ConfigStore —— 模块进程若承担执行层，判据/窗口要读它
         // （宿主进程的 ConfigStore 由 RemotePrefs 监听器维护，两条路径互不干扰）
         com.bydhooker.autostart.bridge.ConfigStore.syncFromSnapshot(all)
+        // 迁移写回的键不在旧 `all` 快照里：显式灌一次，保证首轮发布文本就带新值。
+        inheritedTriple?.let { (on, m) ->
+            com.bydhooker.autostart.bridge.ConfigStore.syncFromSnapshot(
+                mapOf(
+                    BridgeContract.KEY_TRIPLE_AUTO_POWER to on,
+                    BridgeContract.KEY_TRIPLE_POWER_MODE to m,
+                ),
+            )
+        }
+        if (adopted != null) {
+            com.bydhooker.autostart.bridge.ConfigStore.syncFromSnapshot(
+                mapOf(
+                    BridgeContract.KEY_BLE_MAC to adopted.first,
+                    BridgeContract.KEY_BLE_NAME to adopted.second,
+                ),
+            )
+        }
         // 3.4.12：进程启动/桥绑定后把 BLE 配置落到蓝牙侧文件（保证文件先存在，
         // 蓝牙进程此后不再依赖"能不能收到 remote prefs 推送"）
         republishBleConfig()
+        // 6.3.0（docs/125）：桥绑定后立即把 exec 配置同步一次（含三击独立键 + 迁移值），
+        // 避免启动期 BydApp 发布线程先于 loadInto 读到默认快照、system 侧短暂缺新键。
+        republishConfig()
+        // 6.2.4（方案 B）：探针卡已删，钥匙材料缺失时在 App 启动/桥绑定后后台自动补一次
+        com.bydhooker.autostart.ble.direct.BleMaterialSync.ensureAsync("启动/桥绑定")
         // 3.5.1：模块 App **启动的瞬间**再写一次扫描参数（用户要求）。
         // 内部自带"每进程一次"幂等 + 只在「优化」开着时才动 root，关着直接跳过。
         com.bydhooker.autostart.core.BleScanTune.applyBoostOnLaunch(com.bydhooker.autostart.BydApp.appCtx)
@@ -267,6 +348,9 @@ object XposedServiceGate {
         editor()?.putInt(BridgeContract.KEY_WINDOW_SECONDS, v)?.commit()
         SettingsState.windowSeconds = v
         republishConfig()
+        // 6.1.16：「等待窗口」现在也是直连链路的门窗口，必须走蓝牙侧文件主通道
+        // （只发 exec 文本的话 rev 不涨，蓝牙进程 refreshNow 仍选旧文件、windowSeconds 不变）
+        republishBleConfig()
     }
 
     fun writePollIntervalMs(ms: Int) {
@@ -317,6 +401,9 @@ object XposedServiceGate {
         append("mode=").append(SettingsState.mode).append("\n")
         append("windowSeconds=").append(SettingsState.windowSeconds).append("\n")
         append("pollIntervalMs=").append(SettingsState.pollIntervalMs).append("\n")
+        // 6.3.0（docs/125）：三击上电独立配置（system_server 执行层读 config.txt）
+        append("tripleAutoPower=").append(SettingsState.tripleAutoPower).append("\n")
+        append("triplePowerMode=").append(SettingsState.triplePowerMode).append("\n")
     }
 
     /**
@@ -345,6 +432,8 @@ object XposedServiceGate {
     /** 键名必须与 `BridgeContract` 一致：BT 侧 `ConfigStore.syncFromSnapshot` 才认。 */
     private fun buildBleConfigText(rev: Long): String = buildString {
         append("cfgRev=").append(rev).append('\n')
+        // 6.1.16：等待窗口（秒）—— 直连解锁后的开门窗口、岛 S0 倒计时、离开抑制窗口共用。
+        append("windowSeconds=").append(SettingsState.windowSeconds).append('\n')
         append("bleEnabled=").append(SettingsState.bleEnabled).append('\n')
         append("bleAutoPower=").append(SettingsState.bleAutoPower).append('\n')
         append("blePowerMode=").append(SettingsState.blePowerMode).append('\n')
@@ -368,6 +457,21 @@ object XposedServiceGate {
         // 5.0.23（docs/79）：车机蓝牙 MAC —— 同上，新键必须同时出现在这里，
         // 否则文件通道（主通道）缺它 ⇒ 蓝牙进程冷启动后车机 BT 判据恒为"未配置"。
         append("bleCarBtMac=").append(SettingsState.bleCarBtMac).append('\n')
+        // 6.0.0（docs/109）：本地直连的材料与标定。**必须在文件通道里** ——
+        // 蓝牙进程的 prefs 镜像会僵死十几小时，而标定恰恰是"设置页写、蓝牙进程读"。
+        // 标定是多行文本，压成单行（`|` 分隔）再落文件，读侧按行解析不受影响。
+        append("bleDirectDk=").append(SettingsState.bleDirectDk).append('\n')
+        append("bleDirectKeyNo=").append(SettingsState.bleDirectKeyNo).append('\n')
+        append("bleDirectKeyNoAlt=").append(SettingsState.bleDirectKeyNoAlt).append('\n')
+        append("bleDirectCalib=").append(SettingsState.bleDirectCalib.replace('\n', '|')).append('\n')
+        append("bleDirectMaterial=").append(SettingsState.bleDirectMaterial.replace('\n', '|')).append('\n')
+        // 靠近解锁：预热建连 + 连接态判据（`docs/110`）—— 同上，新键必须同时出现在文件通道，
+        // 否则蓝牙进程冷启动后会一直用默认值（A=未设置 / 冷却=60 / 门窗口=60）。
+        // 6.3.1（docs/126）：断连冷却改为固定 60 s（去滑块），`bleWarmCooldown` 不再下发；
+        // 执行层 `LegacyNear.cooldownMs()` 直接读常量，旧配置里的该键被忽略。
+        // 6.3.10（docs/135）：离开触发阈值 A 去滑块，固定 = 落锁阈值 + 10 dB（BleConfig 推导），
+        // `bleLeaveA` 不再下发；旧配置里的该键被忽略。
+        append("bleDoorWindow=").append(SettingsState.bleDoorWindowSec).append('\n')
     }
 
     // ---- BLE 接近解锁（`docs/46` §7）----
@@ -382,7 +486,96 @@ object XposedServiceGate {
         // 关掉时立刻触发一次状态复位，避免"关了还按旧窗口继续判"（注入侧 listener 也会收到）
         if (!v) com.bydhooker.autostart.core.BleHitDetector.reset()
         republishBleConfig()
+        // 6.2.4（方案 B）：打开开关时若缺钥匙材料，后台自动补（显式操作，跳过冷却）
+        if (v) com.bydhooker.autostart.ble.direct.BleMaterialSync.ensureAsync("开启BLE总开关", force = true)
     }
+
+    // ---- BLE 本地直连（6.0.0，`docs/109`）----
+    //
+    // 这些 writer 与既有 BLE writer 同款：先提交再回填 SettingsState，
+    // **最后必须 republishBleConfig()** —— 蓝牙进程真正读的是文件主通道。
+    //
+    // ⚠ 6.1.2（用户口径）：`writeBleDirect` 已删除。本地直连不再有独立开关 ——
+    // 它就是 BLE 方案的实现，随「BLE解锁」总开关生效，探针卡片不得影响基础功能。
+
+    /**
+     * 写入钥匙材料（6.2.4 起由 [com.bydhooker.autostart.ble.direct.BleMaterialSync] 后台自动调用；
+     * 原调用点探针卡「取钥匙材料」已删除）。
+     *
+     * 6.0.0 起写的是**整份材料**（族别/dk/pwd/proto/state/mac/keyNo）：
+     * 实车证明这个端点常常不给 dk，legacy 族只有 pwd —— 只存 dk 会丢掉唯一能用的凭据。
+     * dk / keyNo 仍照旧写一份，供老路径与日志沿用。
+     *
+     * @param keyNoAlt < 0 表示未设置（只用材料里的 keyNo）
+     */
+    fun writeBleDirectMaterial(
+        m: com.bydhooker.autostart.ble.KeyMaterial,
+        keyNoAlt: Int = -1,
+    ) {
+        val e = editor() ?: return
+        val text = m.toText()
+        val dk = m.dkHex ?: ""
+        e.putString(BridgeContract.KEY_BLE_DIRECT_MATERIAL, text)
+        e.putString(BridgeContract.KEY_BLE_DIRECT_DK, dk)
+        e.putInt(BridgeContract.KEY_BLE_DIRECT_KEYNO, m.keyNo)
+        e.putInt(BridgeContract.KEY_BLE_DIRECT_KEYNO_ALT, priorityAlt(keyNoAlt))
+        // 授权得到车机 MAC（`bluetoothMacAddress`）：若用户还没手选过 BLE 目标，直接默认绑定它。
+        // 只在 bleMac 为空时采纳 —— 不覆盖用户已手选 / 已核验过的绑定（qinl 同口径）。
+        val adopted = adoptAuthorizedBleTarget(m)
+        if (adopted != null) {
+            e.putString(BridgeContract.KEY_BLE_MAC, adopted.first)
+            e.putString(BridgeContract.KEY_BLE_NAME, adopted.second)
+        }
+        e.commit()
+        SettingsState.bleDirectMaterial = text
+        SettingsState.bleDirectDk = dk
+        SettingsState.bleDirectKeyNo = m.keyNo
+        SettingsState.bleDirectKeyNoAlt = priorityAlt(keyNoAlt)
+        if (adopted != null) {
+            EventLog.info(
+                "CONFIG",
+                "授权材料含车机 MAC → 默认作为「选择车辆BLE」目标|mac=" + adopted.first +
+                    "|name=" + adopted.second + "（bleMac 原为空，未覆盖用户手选）",
+            )
+        }
+        val snap = HashMap<String, Any>()
+        snap[BridgeContract.KEY_BLE_DIRECT_MATERIAL] = text
+        snap[BridgeContract.KEY_BLE_DIRECT_DK] = dk
+        snap[BridgeContract.KEY_BLE_DIRECT_KEYNO] = m.keyNo
+        snap[BridgeContract.KEY_BLE_DIRECT_KEYNO_ALT] = priorityAlt(keyNoAlt)
+        if (adopted != null) {
+            snap[BridgeContract.KEY_BLE_MAC] = adopted.first
+            snap[BridgeContract.KEY_BLE_NAME] = adopted.second
+        }
+        com.bydhooker.autostart.bridge.ConfigStore.syncFromSnapshot(snap)
+        republishBleConfig()
+    }
+
+    /**
+     * 把授权材料里的 `bluetoothMacAddress` 采纳为默认 BLE 目标（`bleMac`）。
+     *
+     * 【口径（与 qinl `BydLoginKeyFetch` ④ 一致）】
+     * 云端 `bluetoothMacAddress` 是车机真身 MAC（广播 manufacturer data 里回嵌的那一个），
+     * 也就是 `bleMac` 匹配用的值；授权后应默认用它，而不是要求用户再去「选择车辆BLE」手选。
+     *
+     * 【边界】只在 `bleMac` 为空时采纳；用户手选过就一律不动（qinl 的「不覆盖既有绑定」）。
+     * 只更新 `SettingsState`，返回 (mac, name) 由调用方负责写 prefs 并发布配置。
+     */
+    private fun adoptAuthorizedBleTarget(
+        m: com.bydhooker.autostart.ble.KeyMaterial? = null,
+    ): Pair<String, String>? {
+        if (SettingsState.bleMac.isNotEmpty()) return null
+        val mat = m ?: KeyMaterial.parse(SettingsState.bleDirectMaterial) ?: return null
+        val mac = KeyMaterial.formatMac(mat.btMac) ?: return null
+        SettingsState.bleMac = mac
+        SettingsState.bleName = AUTHORIZED_BLE_NAME
+        return mac to AUTHORIZED_BLE_NAME
+    }
+
+    /** 授权自动绑定的显示名（UI 副标题「授权车辆 · MAC」）。 */
+    private const val AUTHORIZED_BLE_NAME = "授权车辆"
+
+    private fun priorityAlt(alt: Int): Int = if (alt < 0) -1 else alt
 
     fun writeBleAutoPower(v: Boolean) {
         editor()?.putBoolean(BridgeContract.KEY_BLE_AUTO_POWER, v)?.commit()
@@ -473,6 +666,19 @@ object XposedServiceGate {
     fun writeBleAutoLockPowerOff(v: Boolean) {
         editor()?.putBoolean(BridgeContract.KEY_BLE_AUTO_LOCK_POWER_OFF, v)?.commit()
         SettingsState.bleAutoLockPowerOff = v
+        republishBleConfig()
+    }
+
+    // 6.3.10（docs/135）：删除 `writeBleLeaveA()` —— 离开触发阈值 A 去滑块，
+    // 固定 = 落锁阈值 + 10 dB，由 `BleConfig.leaveAFor` 从 `exitFor` 推导。
+
+    // 6.3.1（docs/126）：删除 `writeBleWarmCooldown()` —— 断连冷却去滑块、固定 60 s。
+
+    /** 开门检测窗口（秒，10~300）。 */
+    fun writeBleDoorWindow(sec: Int) {
+        val clamped = sec.coerceIn(10, 300)
+        editor()?.putInt(BridgeContract.KEY_BLE_DOOR_WINDOW, clamped)?.commit()
+        SettingsState.bleDoorWindowSec = clamped
         republishBleConfig()
     }
 
@@ -743,6 +949,25 @@ object XposedServiceGate {
                 }
             }
         }, "bydhooker-triple-switch").apply { isDaemon = true }.start()
+    }
+
+    /**
+     * 写「三击电源键解锁自动上电」开关（`docs/125`，6.3.0）。
+     *
+     * 与 APP 方案的 [writeEnabled] 完全独立；落 remote prefs 并立即重发 `config.txt`
+     * （system_server 的三击执行层每次都 `reloadIfChanged()` 重读，无需重启）。
+     */
+    fun writeTripleAutoPower(v: Boolean) {
+        editor()?.putBoolean(BridgeContract.KEY_TRIPLE_AUTO_POWER, v)?.commit()
+        SettingsState.tripleAutoPower = v
+        republishConfig()
+    }
+
+    /** 写「三击电源键解锁自动上电」模式（M1/M2，`docs/125`）。 */
+    fun writeTriplePowerMode(v: String) {
+        editor()?.putString(BridgeContract.KEY_TRIPLE_POWER_MODE, v)?.commit()
+        SettingsState.triplePowerMode = v
+        republishConfig()
     }
 
     fun writeAcquireTs(ts: Long) {

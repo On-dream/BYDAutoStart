@@ -260,7 +260,7 @@ private fun ColumnScope.AuthFlowBody() {
         else -> {
             // NONE：尚未出码（桥不可用时 startAuth 会直接返回）→ 给出降级说明
             Text(
-                "请先打开一次比亚迪官方 App 以激活模块",
+                "请先在 LSPosed 框架启用本模块并授予 root 权限，然后重试",
                 style = MiuixTheme.textStyles.body2,
                 color = MiuixTheme.colorScheme.onSurfaceSecondary,
                 modifier = Modifier.fillMaxWidth(),

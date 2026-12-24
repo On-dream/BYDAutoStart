@@ -408,6 +408,233 @@ public final class BleStatusCache {
         PRIMING.set(false);
     }
 
+    // ------------------------------------------------------------------
+    // ★ 6.1.27：单次「不唤醒基线」（解锁 / 落锁门禁用）
+    //
+    // 用户口径：不打唤醒、不看数据龄，但**必须是有效帧**（time>0 且 门/锁/电/速 非空，
+    // 即 accept() 同口径）；一次靠近/一次离开只取一次，失败不重试按未知，用一次即失效。
+    // 阻塞几秒可接受：等待方在 GATE/PRE 线程，扫描回调只触发 begin。
+    // ------------------------------------------------------------------
+
+    public static final int ONCE_UNLOCK = 1;
+    public static final int ONCE_LOCK = 2;
+    private static final int ONCE_SLOTS = 3;
+    private static final int OS_NONE = 0;
+    private static final int OS_RUNNING = 1;
+    private static final int OS_HAVE = 2;
+    private static final int OS_FAILED = 3;
+    private static final int OS_USED = 4;
+
+    private static final Object ONCE_SYNC = new Object();
+    private static final int[] sOnceState = new int[ONCE_SLOTS];
+    private static final int[] sOnceGen = new int[ONCE_SLOTS];
+    private static final double[] sOnceSpeed = new double[ONCE_SLOTS];
+    private static final int[] sOncePg = new int[ONCE_SLOTS];
+    private static final long[] sOnceTime = new long[ONCE_SLOTS];
+
+    private static final ExecutorService ONCE = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "BYDHK-BLE-ONCE");
+        t.setDaemon(true);
+        return t;
+    });
+
+    /**
+     * 触发一次「不唤醒」取基线（幂等：同一轮已取过/在取/已用过都直接返回 false）。
+     * 不调用 [WakeGate.awake]、不换号、不保温、不做超龄补唤醒。
+     */
+    public static boolean beginOnceNoWake(int purpose, String why) {
+        if (purpose <= 0 || purpose >= ONCE_SLOTS) return false;
+        final int gen;
+        synchronized (ONCE_SYNC) {
+            if (sOnceState[purpose] != OS_NONE) return false;
+            gen = ++sOnceGen[purpose];
+            sOnceState[purpose] = OS_RUNNING;
+            sOnceSpeed[purpose] = Double.NaN;
+            sOncePg[purpose] = -1;
+            sOnceTime[purpose] = 0L;
+        }
+        try {
+            ONCE.execute(() -> onceFetch(purpose, gen, why));
+            return true;
+        } catch (Throwable t) {
+            synchronized (ONCE_SYNC) {
+                if (sOnceGen[purpose] == gen) sOnceState[purpose] = OS_FAILED;
+                ONCE_SYNC.notifyAll();
+            }
+            return false;
+        }
+    }
+
+    private static void onceFetch(int purpose, int gen, String why) {
+        long t0 = System.currentTimeMillis();
+        long deadline = t0 + BridgeContract.BLE_BASELINE_FETCH_TIMEOUT_MS;
+        int reads = 0;
+        boolean ok = false;
+        try {
+            Credential cred = CredentialVault.INSTANCE.current();
+            if (cred == null || WatchRequest.INSTANCE.getStatusSource() == null) {
+                EventLog.INSTANCE.info("BLE_BASE_ONCE", "单次基线跳过（"
+                        + (cred == null ? "无凭据" : "取帧数据源未就绪") + "）|" + why);
+            } else {
+                while (System.currentTimeMillis() < deadline) {
+                    long left = deadline - System.currentTimeMillis();
+                    if (left < MIN_READ_BUDGET_MS) break;
+                    reads++;
+                    FetchOutcome o = WatchRequest.INSTANCE.pollStatus(cred, left, 1, 800L, false);
+                    if (o instanceof FetchOutcome.Frame) {
+                        StatusFrame f = ((FetchOutcome.Frame) o).getFrame();
+                        if (accept(f, why)) {
+                            synchronized (ONCE_SYNC) {
+                                if (sOnceGen[purpose] != gen) return;
+                                sOnceSpeed[purpose] = f.getSpeedKmh();
+                                sOncePg[purpose] = f.getPowerGear() == null ? -1 : f.getPowerGear();
+                                sOnceTime[purpose] = f.getTimeSec();
+                                sOnceState[purpose] = OS_HAVE;
+                                ONCE_SYNC.notifyAll();
+                            }
+                            ok = true;
+                            break;
+                        }
+                    }
+                    try {
+                        Thread.sleep(READ_GAP_MS);
+                    } catch (InterruptedException e) {
+                        break;
+                    }
+                }
+            }
+        } catch (Throwable t) {
+            EventLog.INSTANCE.warn("BLE_BASE_ONCE",
+                    "单次基线异常：" + t.getClass().getSimpleName());
+        }
+        synchronized (ONCE_SYNC) {
+            if (sOnceGen[purpose] != gen) return;
+            if (!ok && sOnceState[purpose] == OS_RUNNING) sOnceState[purpose] = OS_FAILED;
+            ONCE_SYNC.notifyAll();
+            long cost = System.currentTimeMillis() - t0;
+            if (sOnceState[purpose] == OS_HAVE) {
+                EventLog.INSTANCE.info("BLE_BASE_ONCE", "单次基线（不唤醒）" + why
+                        + "：speed=" + sOnceSpeed[purpose] + " km/h，powerGear="
+                        + sOncePg[purpose] + "（time=" + sOnceTime[purpose] + "，用时 "
+                        + cost + "ms，" + reads + " 次读）");
+            } else if (sOnceState[purpose] == OS_FAILED) {
+                EventLog.INSTANCE.info("BLE_BASE_ONCE", "单次基线（不唤醒）" + why
+                        + "：" + (BridgeContract.BLE_BASELINE_FETCH_TIMEOUT_MS / 1000)
+                        + "s 内未取到有效帧 → 本轮按未知（" + reads + " 次读）");
+            }
+        }
+    }
+
+    /**
+     * 等本轮单次基线（最多 maxWaitMs；通常传 [BridgeContract#BLE_BASELINE_FETCH_TIMEOUT_MS]）。
+     * 返回 [SPEED_STILL]/[SPEED_MOVING]/[SPEED_UNKNOWN]；不消费（用后调用 [consumeOnce]）。
+     */
+    public static int awaitOnceNoWake(int purpose, long maxWaitMs) {
+        if (purpose <= 0 || purpose >= ONCE_SLOTS) return SPEED_UNKNOWN;
+        markVerdict(Double.NaN, -1, 0L);
+        long t0 = System.currentTimeMillis();
+        synchronized (ONCE_SYNC) {
+            if (sOnceState[purpose] == OS_RUNNING) {
+                while (sOnceState[purpose] == OS_RUNNING) {
+                    long left = maxWaitMs - (System.currentTimeMillis() - t0);
+                    if (left <= 0L) break;
+                    try {
+                        ONCE_SYNC.wait(Math.min(left, 200L));
+                    } catch (InterruptedException e) {
+                        break;
+                    }
+                }
+            }
+            if (sOnceState[purpose] != OS_HAVE) return SPEED_UNKNOWN;
+            double sp = sOnceSpeed[purpose];
+            markVerdict(sp, sOncePg[purpose], sOnceTime[purpose]);
+            return sp <= BridgeContract.BLE_SPEED_LIMIT_KMH ? SPEED_STILL : SPEED_MOVING;
+        }
+    }
+
+    /** 本轮是否已经取过（取到 / 失败都算，running 也算已发起）。 */
+    public static boolean onceAttempted(int purpose) {
+        if (purpose <= 0 || purpose >= ONCE_SLOTS) return false;
+        synchronized (ONCE_SYNC) {
+            return sOnceState[purpose] != OS_NONE;
+        }
+    }
+
+    /** 本轮是否已出结果（取到或失败，不再 running）。 */
+    public static boolean onceReady(int purpose) {
+        if (purpose <= 0 || purpose >= ONCE_SLOTS) return false;
+        synchronized (ONCE_SYNC) {
+            int s = sOnceState[purpose];
+            return s == OS_HAVE || s == OS_FAILED || s == OS_USED;
+        }
+    }
+
+    public static boolean onceHas(int purpose) {
+        if (purpose <= 0 || purpose >= ONCE_SLOTS) return false;
+        synchronized (ONCE_SYNC) {
+            return sOnceState[purpose] == OS_HAVE;
+        }
+    }
+
+    public static int oncePowerGear(int purpose) {
+        if (purpose <= 0 || purpose >= ONCE_SLOTS) return -1;
+        synchronized (ONCE_SYNC) {
+            return sOnceState[purpose] == OS_HAVE ? sOncePg[purpose] : -1;
+        }
+    }
+
+    public static double onceSpeedKmh(int purpose) {
+        if (purpose <= 0 || purpose >= ONCE_SLOTS) return Double.NaN;
+        synchronized (ONCE_SYNC) {
+            return sOnceState[purpose] == OS_HAVE ? sOnceSpeed[purpose] : Double.NaN;
+        }
+    }
+
+    public static long onceTimeSec(int purpose) {
+        if (purpose <= 0 || purpose >= ONCE_SLOTS) return 0L;
+        synchronized (ONCE_SYNC) {
+            return sOnceState[purpose] == OS_HAVE ? sOnceTime[purpose] : 0L;
+        }
+    }
+
+    /** 用一次即失效：本轮的基线被判定用过之后标记 USED（不可再用于下一次判定）。 */
+    public static void consumeOnce(int purpose, String why) {
+        if (purpose <= 0 || purpose >= ONCE_SLOTS) return;
+        synchronized (ONCE_SYNC) {
+            int s = sOnceState[purpose];
+            if (s == OS_HAVE) {
+                sOnceState[purpose] = OS_USED;
+                EventLog.INSTANCE.debug("BLE_BASE_ONCE", "单次基线已消费（" + why + "）");
+            } else if (s == OS_RUNNING) {
+                // 判定已超时放弃：作废在途结果（gen++），避免稍后写回被下一次复用。
+                sOnceGen[purpose]++;
+                sOnceState[purpose] = OS_USED;
+                ONCE_SYNC.notifyAll();
+                EventLog.INSTANCE.debug("BLE_BASE_ONCE", "单次基线超时放弃（" + why + "）");
+            }
+        }
+    }
+
+    /** 新一轮靠近/离开开始：清槽（在途的旧 fetch 结果按 gen 丢弃）。 */
+    public static void resetOnce(int purpose, String why) {
+        if (purpose <= 0 || purpose >= ONCE_SLOTS) return;
+        synchronized (ONCE_SYNC) {
+            if (sOnceState[purpose] == OS_NONE) return;
+            sOnceGen[purpose]++;
+            sOnceState[purpose] = OS_NONE;
+            sOnceSpeed[purpose] = Double.NaN;
+            sOncePg[purpose] = -1;
+            sOnceTime[purpose] = 0L;
+            ONCE_SYNC.notifyAll();
+        }
+        EventLog.INSTANCE.debug("BLE_BASE_ONCE", "单次基线清槽|" + why);
+    }
+
+    public static void resetAllOnce(String why) {
+        resetOnce(ONCE_UNLOCK, why);
+        resetOnce(ONCE_LOCK, why);
+    }
+
     // ------------------------------------------------------------------ 内部
 
     /**

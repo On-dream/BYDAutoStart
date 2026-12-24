@@ -79,6 +79,24 @@ object BleHitDetector {
     enum class State { IDLE, TRIGGERED }
 
     /**
+     * 信号来源（`docs/110` §6.2）。
+     *
+     * 【为什么要有这一维】连接态与广播态的 RSSI **不同源**（PHY/发射功率/信道/滤波都不同，
+     * 系统性偏差通常 2~5 dB），阈值不能互套；但"收到一帧信号"这件事的语义完全相同 ——
+     * 都该刷新存活性、都能参与进入判定。所以不是两套状态机，而是同一状态机的两个入口。
+     */
+    enum class Src { ADV, LINK }
+
+    /**
+     * 连接态解锁要求连续几帧 `rssi >= enter`（`docs/110` §8）。
+     *
+     * 【为什么这里要多帧、广播侧仍是单帧】连接态 500 ms 一帧，凑 2 帧只多花 0.5 s，
+     * 却把单帧抖动挡掉；广播侧帧间隔中位 6 s，要求两帧会白等 5~10 s（`docs/49` §1.2），
+     * 得不偿失。两个口径的"帧密度"差了一个数量级，所以判据不能统一。
+     */
+    private const val LINK_HIT_FRAMES = 2
+
+    /**
      * 一次判定的结论。
      *
      * @param hit        本次是否应该下发解锁
@@ -103,6 +121,12 @@ object BleHitDetector {
 
     /** 最近一次收到"我的车"的帧（含不参与判定的帧）—— 唯一用于算 gap 的时间戳。 */
     private var lastFrameTs = 0L
+
+    /**
+     * 6.3.7：最近一次广播帧与上一帧的间隔（ms；首帧 = Long.MAX_VALUE）。
+     * 供 LINK_ONLY 结束后的「预热抑制」判定「20 s 无帧」用（[com.bydhooker.autostart.ble.flow.BleFlow]）。
+     */
+    private var lastGapMs = 0L
 
     /** 最近一次命中，用于 30 s 限频。 */
     private var lastHitTs = 0L
@@ -129,12 +153,53 @@ object BleHitDetector {
     /** 本轮解锁的"安静期"提示是否已经打过（避免弱帧期间每帧刷一行）。 */
     private var quietLogged = false
 
+    /** 连接态 `rssi >= enter` 的**连续帧数**（`docs/110` §8：预热态要求 2 帧）。 */
+    private var linkHits = 0
+
+    /**
+     * 会话存活探针（由**会话层**注册：legacy 直连 / DK 均可）。
+     *
+     * 【为什么用回调而不是让本类去认识具体会话】`core` 不该依赖 `ble.direct`。
+     * 会话层自己最清楚"我还有没有活着的链路"，注册一个 `() -> Boolean` 就够了。
+     */
+    @Volatile
+    private var sessionProbe: (() -> Boolean)? = null
+
+    /** 注册会话存活探针（null = 注销）。 */
+    fun registerSessionProbe(p: (() -> Boolean)?) {
+        sessionProbe = p
+    }
+
+    /**
+     * **本进程是否正处在一个"我们自己开的" BLE 会话里** —— 夜间闸门的唯一豁免依据。
+     *
+     * 两个来源任一成立：
+     * - `TRIGGERED`：我们解过锁、还没落锁（4.4.0 起的口径，`BleScanPolicyHook` 也用它续扫）；
+     * - 会话层还有一个活着的会话（本轮新增：预热 WARMING / 门窗口 UNLOCKED / 离开确认 LEAVE_CHECK）。
+     *
+     * 【为什么它就是"锁存"】会话在、豁免在；会话被回收或 `onLocked()`/`reset()` 之后为 false ——
+     * 不需要额外一个会泄漏的布尔量，"会话结束即复位"是自然成立的（用户 2026-12-14 口径）。
+     */
+    fun inSession(): Boolean {
+        if (currentState() == State.TRIGGERED) return true
+        val p = sessionProbe ?: return false
+        return try {
+            p()
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
     @Synchronized
     fun currentState(): State = state
 
     /** 最近一次收到车的帧的时刻（0 = 还没收到过）。离车落锁的延迟任务用它复核是否真断帧。 */
     @Synchronized
     fun lastFrameTsMs(): Long = lastFrameTs
+
+    /** 6.3.7：最近一帧广播与上一帧的间隔（ms；首帧 = Long.MAX_VALUE；连接态信号会清零）。 */
+    @Synchronized
+    fun lastFrameGapMs(): Long = lastGapMs
 
     /**
      * 最近一帧 `rssi >= enter` 的时刻（0 = 还没出现过）。
@@ -149,7 +214,7 @@ object BleHitDetector {
      * 基线取 `lastHitTs`（= 进入 TRIGGERED 的那一刻），与 30 s 限频共用同一个时间戳 ——
      * 语义都是"最近一次解锁命中"，不需要再加一个字段。
      */
-    private fun quietRemainMs(now: Long): Long {
+    fun quietRemainMs(now: Long): Long {
         if (lastHitTs == 0L) return 0L
         val remain = lastHitTs + BleConfig.lockQuietMs() - now
         return if (remain > 0L) remain else 0L
@@ -181,6 +246,11 @@ object BleHitDetector {
      * 解一下地抖。所以：复位到 IDLE（人回来按新会话处理），同时把 `lastHitTs` 记为现在，
      * 借 [`BridgeContract.BLE_MIN_INTERVAL_MS`] 挡掉落锁后 30 s 内的立刻解锁。
      */
+    /**
+     * **离开收尾**（仅由链路趋势确认离开 / 落锁流程收尾调用）。
+     * 6.1.27：状态只由信号边沿驱动（≥enter→TRIGGERED、<exit 或无信号→IDLE）；
+     * 本方法保留为离开完成时的 IDLE 收尾与限频打点，不再由解锁门禁/未发出等保护判据反向调用。
+     */
     @Synchronized
     fun onLocked() {
         state = State.IDLE
@@ -188,6 +258,7 @@ object BleHitDetector {
         exitFrames = 0
         exitFirstTs = 0L
         quietLogged = false
+        linkHits = 0
     }
 
     /**
@@ -209,12 +280,9 @@ object BleHitDetector {
      */
     @Synchronized
     fun onUnlockDeclined(now: Long) {
-        state = State.TRIGGERED
-        lastHitTs = now
-        triggeredAt = now
-        exitFrames = 0
-        exitFirstTs = 0L
-        quietLogged = false
+        // 6.1.27：状态只由信号驱动。进入阈值时 onFrame 已置 TRIGGERED；
+        // 保护判据（上电/车速/限频）只影响"是否真的执行解锁"，不改 state。
+        // lastHitTs 已由命中边沿记过，这里不重复后移（避免延长限频/安静期）。
     }
 
     /** 整机复位（关总开关 / 换绑车辆时用）。 */
@@ -222,12 +290,32 @@ object BleHitDetector {
     fun reset() {
         state = State.IDLE
         lastFrameTs = 0L
+        lastGapMs = 0L
         lastHitTs = 0L
         lastStrongTs = 0L
         triggeredAt = 0L
         exitFrames = 0
         exitFirstTs = 0L
         quietLogged = false
+        linkHits = 0
+        // 6.3.5（docs/130）：整机复位（关总开关 / 换绑）时一并清云端落锁建连抑制
+        CloudLockGuard.clear()
+    }
+
+    /**
+     * 解锁指令最终**没发出去**（认证失败 / 挂起作废 / 写失败 / 会话未受理）→ 回滚 TRIGGERED。
+     *
+     * 【与「闸门拦下」的区别】闸门（车机 BT 已连 / 档位非 P）拦下**留在** TRIGGERED、
+     * 本趟不重试（用户 2026-12-14 拍板的设计）；这里是"指令根本没出网卡"——
+     * 不回滚就会一直卡在 TRIGGERED（连接态信号只续命不判、30s 无帧复位也到不了），
+     * 18:51 实证：命中置位 → 认证失败 → 整段不再判解锁，直到 19:31 落锁才复位。
+     *
+     * 保留 `lastHitTs`（命中限频仍在）：命中→失败→回滚不会立刻重打，防止循环。
+     */
+    @Synchronized
+    fun onUnlockNotSent() {
+        // 6.1.27：不再回滚 IDLE —— 进入阈值即 TRIGGERED（纯信号）；
+        // 失败由 30 s 限频挡重试，跌破 exit / 断帧才回 IDLE。
     }
 
     /**
@@ -251,6 +339,8 @@ object BleHitDetector {
         // 4.7.5：必须走 exitFor()，否则「自定义落锁阈值」只是个日志装饰（见类注释）。
         val exit = BleConfig.exitFor(enter)
         val gap = if (lastFrameTs == 0L) Long.MAX_VALUE else now - lastFrameTs
+        // 6.3.7：记录本帧间隔（预热抑制解除判据用），再推进时间戳
+        lastGapMs = gap
         // 先记账，再做判定：本帧无论走哪个分支都属于"听到过车"
         lastFrameTs = now
         // 5.0.23：`rssi >= enter` 的帧要在**所有分支之前**记账 —— 出口二在
@@ -284,10 +374,9 @@ object BleHitDetector {
                 return Verdict(false, state, reset, false)
             }
 
-            // ---- 4.9.5：解锁后的安静期内，**跌破 exit 不作为离开证据**（docs/54）----
-            //
-            // 只挡 exit，**不挡 gap**（上面的断帧复位照常生效）：断帧 30 s 是物理证据
-            // （车一直在播，收不到 = 走出链路预算），跟"刚解锁 3 秒"没有因果关系。
+            // ★ 6.1.27：状态机只由信号驱动 —— 单帧跌破 exit 即 IDLE + 离开边沿。
+            //   解锁后 30 s 安静期内不把跌破 exit 当离开证据（防刚解锁掏兜/转身误锁）；
+            //   断帧 gap 30 s 仍照常复位（上面的出口一，不受安静期拦）。
             val quietRemain = quietRemainMs(now)
             if (quietRemain > 0L) {
                 if (!quietLogged) {
@@ -298,35 +387,12 @@ object BleHitDetector {
                 return Verdict(false, state, reset, false)
             }
 
-            if (exitFrames == 0) exitFirstTs = now
-            exitFrames++
-            val needFrames = if (exitStrict()) EXIT_FRAMES_POWER_OFF else EXIT_FRAMES_DEFAULT
-            val needMs = if (exitStrict()) EXIT_MIN_MS_POWER_OFF else 0L
-            if (exitFrames < needFrames || (needMs > 0L && now - exitFirstTs < needMs)) {
-                // 单帧跌破可能只是转身/遮挡；落锁下电档还要凑满帧数与 3 s 跨度
-                return Verdict(false, state, reset, false)
-            }
-            // 5.0.23（docs/79）：**不复位**。跌破 exit 降级为"一次离开事件"——
-            // 状态保持 TRIGGERED，真正的复位只由上面的 gap 30 s 完成。
-            //
-            // 【为什么必须改】原来这里 `state = IDLE`，而 `BleScanHook` 只在 TRIGGERED 时
-            // 调 `onFrameSeen()` ⇒ 复位之后 18 s 断帧计时器不再被续命，然后
-            // `onIdleTimeout` 在 gap 小于门槛时直接 return（不重排）⇒ 计时器彻底丢失。
-            // 结果：落锁被"车仍上电 / 车机蓝牙仍连接"挡下之后，人真的走开也不会锁
-            // （docs/76 B1，docs/73 §7.4 的预期其实与代码不符）。
-            //
-            // 【代价，已知并接受】判离后若信号持续低于 exit（手机放金属包/后备箱夹层），
-            // 每 2 帧会再报一次 ⇒ 每轮落锁流程都要一发 12 s 唤醒。实测量级很小
-            // （12-06 19:44 ~ 12-07 21:48 共 4 次 DISARM），故暂不做回滞武装（docs/79 §1/§5）。
-            val span = if (exitFirstTs == 0L) 0L else now - exitFirstTs
+            state = State.IDLE
             exitFrames = 0
             exitFirstTs = 0L
-            val how = when {
-                needFrames <= 1 -> "1 帧"
-                needMs > 0L -> "连续 $needFrames 帧且跨度 $span s（≥ ${needMs / 1000} s，落锁下电档）"
-                else -> "连续 $needFrames 帧"
-            }
-            log("BLE_DISARM", "$how < exit=$exit ⇒ 判离开（不复位，等断帧复位）|rssi=$rssi")
+            quietLogged = false
+            linkHits = 0
+            log("BLE_DISARM", "1 帧 rssi=$rssi < exit=$exit ⇒ 判离开，复位 IDLE")
             return Verdict(false, state, reset, false, left = true)
         }
 
@@ -340,22 +406,91 @@ object BleHitDetector {
             return Verdict(false, state, reset, false)
         }
 
-        // ---- ④ 限频 ----
-        val sinceLast = if (lastHitTs == 0L) Long.MAX_VALUE else now - lastHitTs
-        if (sinceLast < BridgeContract.BLE_MIN_INTERVAL_MS) {
-            return Verdict(false, state, reset, true)
-        }
-
+        // ★ 6.1.27：进入阈值先把状态推到 TRIGGERED（纯信号），限频只决定是否执行解锁。
+        //   被 30 s 限频挡下的这次进入"丢弃"：状态已 TRIGGERED，需跌破 exit 再回来才有下一次机会。
         state = State.TRIGGERED
-        lastHitTs = now
         triggeredAt = now
         exitFrames = 0
         exitFirstTs = 0L
         quietLogged = false          // 新一轮安静期，提示重新计一次
+        val sinceLast = if (lastHitTs == 0L) Long.MAX_VALUE else now - lastHitTs
+        if (sinceLast < BridgeContract.BLE_MIN_INTERVAL_MS) {
+            return Verdict(false, state, reset, true)
+        }
+        lastHitTs = now
         return Verdict(true, state, reset, false)
     }
 
-    /** 状态跃迁留痕：现场排查"为什么又解锁/为什么不解锁"全靠它。 */
+    /**
+     * **喂一次信号**（`docs/110` §6.2）—— 广播帧与链路 RSSI 共用同一个入口。
+     *
+     * 【为什么必须统一在这层】`TRIGGERED` 之后的"是否离开"本来就在这里算。连接态另起
+     * 一套判定会出现两套时间基准，失联误判几乎必然；所以连接态只是**多了一个信号来源**。
+     *
+     * 内部行为：
+     * - 一律刷新 `lastFrameTs` ⇒ 断帧计时（含 20 s 落锁门槛）被自然续命，**不需要"冻结"分支**；
+     * - `src=ADV` 完整走 [onFrame]（含 exit/gap 出口，行为与改动前逐字节相同）；
+     * - `src=LINK` 只做"续命 + 进入判定"，且进入要求 [LINK_HIT_FRAMES] 连续帧。
+     *   离开判定**不在这里**：链路的离开证据是"3 帧递减趋势"，由 `LegacyDirectProbe`
+     *   的 LEAVE_CHECK 相位持有原始样本（这里只有一帧，判不了趋势）。
+     *
+     * @param allowHit 是否允许本帧**推进判定**（`false` = 只续命）。
+     *
+     * 【为什么要有这个开关（2026-12-14 通勤事故）】喂信号本身有副作用：`src=LINK` 命中时
+     * 会把状态推到 `TRIGGERED`。而调用方（`LegacyNear`）在"会话已回收 / 相位不是预热态"
+     * 时**不该**产生这个副作用 —— 否则验收顺序一反过来，就变成"状态说已解锁、解锁没做、
+     * 落锁会话也没建"，且状态卡死到有人走开为止。现在由调用方先判守卫、再用 `false` 只喂命。
+     *
+     * ⚠ 即使 `allowHit=false`，`lastFrameTs` 仍会刷新 —— 20 s 无信号兜底依赖它，
+     * 不能因为"这帧不判解锁"就让人在车里被云端落锁。
+     */
+    @Synchronized
+    fun onSignal(
+        now: Long,
+        rssi: Int,
+        src: Src,
+        enter: Int,
+        judge: Boolean = true,
+        allowHit: Boolean = true,
+    ): Verdict {
+        if (src == Src.ADV) return onFrame(now, rssi, enter, judge)
+
+        lastGapMs = 0L
+        lastFrameTs = now
+        if (rssi >= enter) lastStrongTs = now
+
+        if (state == State.TRIGGERED) {
+            // 已解锁/在车里：连接态信号只续命，不产生任何动作
+            return Verdict(false, state, false, false)
+        }
+        if (!allowHit) {
+            // 只续命：不累计连击、不推进状态（调用方处于"不该解锁"的相位）
+            linkHits = 0
+            return Verdict(false, state, false, false)
+        }
+        if (!judge || rssi < enter) {
+            linkHits = 0
+            return Verdict(false, state, false, false)
+        }
+        linkHits++
+        if (linkHits < LINK_HIT_FRAMES) {
+            return Verdict(false, state, false, false)
+        }
+        linkHits = 0
+        state = State.TRIGGERED
+        triggeredAt = now
+        exitFrames = 0
+        exitFirstTs = 0L
+        quietLogged = false
+        val sinceLast = if (lastHitTs == 0L) Long.MAX_VALUE else now - lastHitTs
+        if (sinceLast < BridgeContract.BLE_MIN_INTERVAL_MS) {
+            return Verdict(false, state, false, true)
+        }
+        lastHitTs = now
+        return Verdict(true, state, false, false)
+    }
+
+
     private fun log(tag: String, msg: String) {
         try {
             EventLog.info(tag, msg)

@@ -31,10 +31,7 @@ object BleConfig {
      *
      * 所以：窗口内 exit 不作数（状态保留 TRIGGERED），gap 照常复位。
      */
-    fun lockQuietMs(): Long {
-        val sec = ConfigStore.windowSeconds
-        return (if (sec > 0) sec else 60) * 1000L
-    }
+    fun lockQuietMs(): Long = BridgeContract.BLE_UNLOCK_QUIET_MS
 
     /**
      * 当前生效的进入阈值。
@@ -65,6 +62,26 @@ object BleConfig {
     }
 
     /**
+     * 建连确认离开的阈值 **A**（**广播口径**，`docs/110` §6.3）。
+     *
+     * 【与 [exitFor] 的区别】B（= exitFor）是**连接口径**的落锁判据，A 只是"值得建连去确认"
+     * 的广播口径触发值。
+     *
+     * ★ 6.3.10（2026-12-23 用户拍板）：去掉设置页滑块，**固定 = 落锁阈值 + 10 dB**
+     * （`exitFor(enter) + 10`；仍夹到 `enter - 1`，避免自定义落锁阈值贴近 enter 时 A ≥ enter
+     * 导致站在车边就反复建连确认）。旧 `bleLeaveA` 配置键与 UI 一并删除；A 随解锁/落锁阈值
+     * 联动（含自定义落锁阈值）自动推导，不再有独立配置。
+     */
+    fun leaveAFor(enter: Int): Int =
+        minOf(exitFor(enter) + BridgeContract.BLE_LEAVE_A_OFFSET_DB, enter - 1)
+
+    /**
+     * 连接态判离开的阈值 **B**（连接口径）。直接复用现有「落锁阈值」滑块 ——
+     * 它本来就是"信号跌破它即判人走了"，只是现在这个值由链路 RSSI 来比。
+     */
+    fun leaveBFor(enter: Int): Int = exitFor(enter)
+
+    /**
      * 这一帧要不要参与**进入判定**（解锁）。
      *
      * 顺序：总开关/未绑定 → 夜间开关 → 亮屏/息屏（两者同权）。
@@ -83,12 +100,20 @@ object BleConfig {
      *
      * 夜间判定用「22:00–06:00」，与系统 `isAllowScan` 的口径一致（`docs/43` §3）。
      *
+     * 【★ 2026-12-14 会话内夜豁免（用户口径）】
+     * **一次会话开启后刚好跨过 22:00，会话持续期间夜间闸门不生效**，等锁车/下电
+     * （会话结束）后才复位 —— 与 4.4.0 在 `isAllowScan` 里对 `TRIGGERED` 续扫的做法同源，
+     * 现在把"会话"扩到预热/门窗口/离开确认，并且**判定侧也认同一件事**
+     * （此前只续扫、判定侧照样停，会出现"还在扫、但永不解锁"的半截状态）。
+     * 判据只有一处：[BleHitDetector.inSession]。
+     *
      * @param screenOn 只为对称保留（将来若再按屏态细分）；当前不影响返回值。
      */
     @Suppress("UNUSED_PARAMETER")
     fun shouldJudge(screenOn: Boolean): Boolean {
         if (!armed()) return false
-        if (nightBlocked()) return false
+        // 会话内的夜豁免：先看有没有会话，再问夜间 —— 顺序反过来就永远豁免不到。
+        if (nightBlocked() && !BleHitDetector.inSession()) return false
         return true
     }
 

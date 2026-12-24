@@ -15,11 +15,24 @@ import top.yukonga.miuix.kmp.basic.ButtonDefaults
 import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.basic.Surface
 import top.yukonga.miuix.kmp.icon.MiuixIcons
-import top.yukonga.miuix.kmp.icon.extended.Home
-import top.yukonga.miuix.kmp.icon.extended.Info
-import top.yukonga.miuix.kmp.icon.extended.Lock
-import top.yukonga.miuix.kmp.icon.extended.Timer
+import top.yukonga.miuix.kmp.icon.symbol.HomeScreen
+import top.yukonga.miuix.kmp.icon.symbol.Info
+import top.yukonga.miuix.kmp.icon.symbol.Lock
+import top.yukonga.miuix.kmp.icon.symbol.Timer
+import top.yukonga.miuix.kmp.symbol.toImageVector
 import top.yukonga.miuix.kmp.theme.MiuixTheme
+
+/**
+ * miuix rc06：图标从 miuix-icons（`icon.extended.*`）换为 miuix-icons-symbol
+ * （`MiuixIcons.Symbol.*`），`IconValueRow` 仍收 ImageVector → lazy 物化一次并缓存。
+ *
+ * ⚠️ 符号集里没有同名的 `Home`：车况卡「主驾门」先用 `HomeScreen`（房形），
+ *    真机核对图形后如不对再换 `HomeButton`。
+ */
+private val icTimer by lazy { MiuixIcons.Symbol.Timer.toImageVector() }
+private val icHome by lazy { MiuixIcons.Symbol.HomeScreen.toImageVector() }
+private val icLock by lazy { MiuixIcons.Symbol.Lock.toImageVector() }
+private val icInfo by lazy { MiuixIcons.Symbol.Info.toImageVector() }
 
 /**
  * 车况区块（**2026-11-10 从设置页迁到首页**）。
@@ -63,15 +76,15 @@ fun VehicleStatusCard() {
         // 原先是值位显示「—」+ 卡片底部另起一条灰色「未获取车况」横条，
         // 真机观感是同一件事说了两遍、且那条灰条把卡片撑高；现改为**只在值位表达**，
         // 灰条删除（失败信息仍需保留，见下）。
-        IconValueRow(MiuixIcons.Timer, "数据年龄",
+        IconValueRow(icTimer, "数据年龄",
             when {
                 !hasData -> "未获取"
                 // 服务端没给时间戳（time=0）：如实说不知道，不拿 epoch 差值冒充年龄
                 f["ageSec"] == "time=0" -> "未知（服务端未返回时间）"
                 else -> f["ageSec"]?.let { "${it} 秒" } ?: "—"
             })
-        IconValueRow(MiuixIcons.Home, "主驾门", lfdText)
-        IconValueRow(MiuixIcons.Lock, "门锁", lockText)
+        IconValueRow(icHome, "主驾门", lfdText)
+        IconValueRow(icLock, "门锁", lockText)
         // 档位 / 车辆状态：原本是两个裸数字行（截图里是「档位 1」「车辆状态 2」），
         // 现**合并为一行「车辆状态」**并文字化，理由：
         //  ① 实测中 `powerGear` 与 `vehicleState` **恒同现**（01:26 上电 = (3, 0)，
@@ -80,7 +93,7 @@ fun VehicleStatusCard() {
         // 映射依据（**不编造**）：`powerGear == 3` = 已上电是**实测确认**的上电判据；
         // `1` = 未上电来自上述配对观测；`0` 与 `vehicleState == 1` 的语义项目内
         // 【不知道】（`01` §14 待确认项 #14）→ 一律显示「未知（原值）」。
-        IconValueRow(MiuixIcons.Info, "车辆状态", if (hasData) vehicleStateText(f) else "未获取")
+        IconValueRow(icInfo, "车辆状态", if (hasData) vehicleStateText(f) else "未获取")
         // 状态行：**只在查询失败时渲染**（未查询的「未获取」已在各行值位表达，
         // 不再另起一条灰条重复；成功时同样不显示「查询成功」——用户拍板）。
         if (failed) {

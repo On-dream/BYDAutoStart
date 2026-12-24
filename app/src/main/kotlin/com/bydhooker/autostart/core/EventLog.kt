@@ -13,7 +13,9 @@ import java.util.Locale
  * 事件日志（`15` §6.3 / §8）—— **宿主进程**写自己的 `files/bydhooker/events.log`，
  * 设置页进程写自己的一份，两端互不可读（不同 UID）。
  *
- * - 单文件上限 **256 KB**（2026-12-03 用户下调，原 512 KB），触顶裁到尾部约 128 KB（见 [MAX_FILE_BYTES]）
+ * - 单文件上限**按进程可配**（2026-12-17 起）：BLE 蓝牙扩展 512 KB，三击（system_server）、
+ *   官方 App、NFC（tsmclient）128 KB，模块 App 自己保持默认 256 KB；触顶裁到尾部约一半
+ *   （见 [init] 的 `maxKb` 参数）
  * - 内存缓冲上限 500 条（`18` §7.2 滚动表现）
  * - 敏感字段写入前统一掩码（13 类字段，含 DEBUG 级；裁定 E：统计仍须如实）
  * - **导出（2026-11-10 改）**：设置页点「导出」时由 [com.bydhooker.autostart.data.LogExporter]
@@ -29,23 +31,30 @@ object EventLog {
     private const val EXPORT_PREFIX = "bydautostart-log-"
 
     /**
-     * 单文件字节上限 **256 KB**（2026-12-03 用户下调，原 512 KB）。
+     * 单文件字节上限默认值 **256 KB**（2026-12-03 用户下调，原 512 KB）。
      *
      * 为什么要限：宿主进程里 DEBUG 级 `STATUS` / `RECEIPT` 每秒一条，长时间挂机后
      * `events.log` 会无限增长（官方 App 私有目录，用户很难自己清），既占空间又让
      * 导出文件臃肿。且本模块的日志最终是给人看的，超出部分没人会读。
      *
-     * 触顶后**保留尾部** [TRIM_KEEP_BYTES]（约 128 KB）：近期事件才是排查所需，
+     * 触顶后**保留尾部**约一半字节（[trimKeepBytes]，默认约 128 KB）：近期事件才是排查所需，
      * 砍掉最早的一半，比「清空」保留的信息多，也比「滚动成多个文件」简单
      * （多文件会让导出与 root 读取的路径处理都变复杂，收益不成正比）。
+     *
+     * ★ 2026-12-17 用户口径：**按链路分档** —— BLE 链路（蓝牙扩展）放宽到 512 KB；
+     * 三击（system_server）、官方 App、NFC（tsmclient）缩减到 128 KB；其余默认 256 KB。
+     * 由 [init] 的 `maxKb` 参数在进程装配时设定（每进程一份 events.log，互不影响）。
      */
-    private const val MAX_FILE_BYTES = 256 * 1024
+    private const val DEFAULT_MAX_KB = 256
 
-    /** 触顶后保留的尾部字节数（约一半）。按**行边界**切，不会切断多字节字符。 */
-    private const val TRIM_KEEP_BYTES = 128 * 1024
+    /** 当前进程的单文件字节上限（默认 256 KB，可经 [init] 的 `maxKb` 覆盖）。 */
+    @Volatile private var maxFileBytes: Long = DEFAULT_MAX_KB * 1024L
 
-    /** 截断标记行（保留在文件头，说明前面还有更早的内容已被丢弃）。 */
-    private const val TRIM_MARK = "[日志超过 256 KB，更早的内容已截断]"
+    /** 触顶后保留的尾部字节数（约为上限的一半）。按**行边界**切，不会切断多字节字符。 */
+    @Volatile private var trimKeepBytes: Long = DEFAULT_MAX_KB * 1024L / 2
+
+    /** 截断标记行（保留在文件头，说明前面还有更早的内容已被丢弃）；按当前上限显示 KB 数。 */
+    private fun trimMark(): String = "[日志超过 " + (maxFileBytes / 1024L) + " KB，更早的内容已截断]"
 
     /**
      * 当前文件字节数缓存（-1 = 未知，下次 append 时读 `length()` 重建）。
@@ -85,6 +94,9 @@ object EventLog {
 
     /** 已提交但尚未落盘的条数；超过 [MAX_PENDING_WRITES] 说明 IO 线程被拖住，直接丢弃。 */
     private val pendingWrites = java.util.concurrent.atomic.AtomicInteger()
+
+    /** 因落盘积压而**被丢弃**的 DEBUG/INFO 条数（进程内累计）。丢一条就 +1，便于判断日志空洞。 */
+    private val droppedWrites = java.util.concurrent.atomic.AtomicInteger()
 
     /** 队列上限：正常水位是个位数，只有 IO 线程卡死（如存储满）才会触及。 */
     private const val MAX_PENDING_WRITES = 2048
@@ -161,10 +173,22 @@ object EventLog {
     /** remote prefs 反向推送实测失败后永久停用，避免反复尝试与刷日志。 */
     private var file: File? = null
 
-    /** 宿主进程内初始化（onPackageLoaded 后调用一次；幂等）。 */
+    /** 宿主进程内初始化（onPackageLoaded 后调用一次；幂等）。默认上限 256 KB。 */
     fun init(filesDir: java.io.File) {
+        init(filesDir, DEFAULT_MAX_KB)
+    }
+
+    /**
+     * 宿主进程内初始化（幂等）：`maxKb` = 本进程 events.log 的单文件上限（KB）。
+     *
+     * 2026-12-17 按链路分档：BLE 512、三击/官方 App/NFC 128、其余 256。
+     * 裁剪保留尾部 = 上限的一半；截断标记行按当前上限动态生成。
+     */
+    fun init(filesDir: java.io.File, maxKb: Int) {
         if (file != null) return
         try {
+            maxFileBytes = maxKb.coerceAtLeast(16).toLong() * 1024L
+            trimKeepBytes = maxFileBytes / 2
             val dir = File(filesDir, DIR_NAME).apply { mkdirs() }
             val f = File(dir, FILE_NAME)
             // 预创建空文件（2026-11-09）：目录建好后若尚无任何事件，文件并不存在，
@@ -201,6 +225,11 @@ object EventLog {
      */
     fun ensureInit(filesDir: java.io.File) {
         init(filesDir)
+    }
+
+    /** 幂等初始化（指定本进程上限 KB，2026-12-17 按链路分档）。 */
+    fun ensureInit(filesDir: java.io.File, maxKb: Int) {
+        init(filesDir, maxKb)
     }
 
     /**
@@ -249,7 +278,24 @@ object EventLog {
      */
     private fun submitWrite(entry: LogEntry, waitForDone: Boolean) {
         if (file == null) return
-        if (!waitForDone && pendingWrites.get() >= MAX_PENDING_WRITES) return
+        if (!waitForDone && pendingWrites.get() >= MAX_PENDING_WRITES) {
+            // ★ 2026-12-14：丢弃**必须留痕**。以前这里是静默 return，日志里出现空洞时
+            //   完全无法判断是"没发生"还是"被丢了" —— 排查最怕这种假阴性。
+            //   每 100 条报一次（走框架日志 + logcat，不进文件，避免自己再占额度）。
+            val n = droppedWrites.incrementAndGet()
+            if (n % 100 == 1) {
+                try {
+                    frameworkLogger?.invoke(
+                        5,
+                        "BYDAutoStart",
+                        "LOG_DROP | 落盘积压 ≥ $MAX_PENDING_WRITES，已丢弃 $n 条 DEBUG/INFO" +
+                            "（内存仍保留最近 $MAX_ENTRIES 条，导出文件会有空洞）",
+                    )
+                } catch (_: Throwable) {
+                }
+            }
+            return
+        }
         pendingWrites.incrementAndGet()
         val latch = if (waitForDone) java.util.concurrent.CountDownLatch(1) else null
         try {
@@ -544,10 +590,10 @@ object EventLog {
                     tsFmt().format(Date(entry.ts)), entry.level, entry.event, entry.summary,
                 ).toByteArray(StandardCharsets.UTF_8)
 
-                // 256 KB 上限：先看写入后是否会越界，越界则先把文件裁到尾部 ~128 KB。
+                // 按本进程上限裁剪：先看写入后是否会越界，越界则先把文件裁到尾部约一半。
                 // 计数字段失准（-1）时以真实 length 重建，避免一直不裁。
                 if (fileBytes < 0) fileBytes = f.length()
-                if (fileBytes + bytes.size > MAX_FILE_BYTES) {
+                if (fileBytes + bytes.size > maxFileBytes) {
                     trimToTail(f)   // 须在 ioLock 内调用
                 }
                 f.appendBytes(bytes)
@@ -560,7 +606,7 @@ object EventLog {
     }
 
     /**
-     * 把文件裁到尾部约 [TRIM_KEEP_BYTES]，并在头部留下 [TRIM_MARK]。
+     * 把文件裁到尾部约 [trimKeepBytes]（本进程上限的一半），并在头部留下 [trimMark]。
      *
      * **调用约定：必须在 [ioLock] 内调用**（[appendFile] 已持锁）。这里是全类最重的
      * 同步 I/O（`readText` + `split` + `writeText`，256 KB 量级单次 30–80 ms），
@@ -576,12 +622,12 @@ object EventLog {
             var start = lines.size
             for (i in lines.indices.reversed()) {
                 val size = lines[i].toByteArray(StandardCharsets.UTF_8).size + 1
-                if (total + size > TRIM_KEEP_BYTES && total > 0) break
+                if (total + size > trimKeepBytes && total > 0) break
                 total += size
                 start = i
             }
             val kept = StringBuilder()
-            kept.append(TRIM_MARK).append('\n')
+            kept.append(trimMark()).append('\n')
             for (i in start until lines.size) {
                 kept.append(lines[i])
                 if (i != lines.size - 1) kept.append('\n')

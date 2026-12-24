@@ -43,6 +43,12 @@ public final class BleEnv {
     private static volatile byte[] sMac;
     private static volatile String sMacSrc = "";
 
+    /** 材料自带的 MAC（[materialMac] 的缓存）与去重后的目标集合（[targetMacs] 的缓存）。 */
+    private static volatile byte[] sMatMac;
+    private static volatile String sMatSrc = "";
+    private static volatile byte[][] sTargets;
+    private static volatile String sTargetsKey = "";
+
     private BleEnv() {
     }
 
@@ -309,7 +315,12 @@ public final class BleEnv {
     /** 目标 MAC（6 字节）；未配置/非法返回 null。字符串变化时自动重解析。 */
     public static byte[] targetMac() {
         String src = ConfigStore.INSTANCE.getBleMac();
-        if (src == null || src.isEmpty()) return null;
+        if (src == null || src.isEmpty()) {
+            // 清空也要作废缓存：否则 sMacSrc 还留着旧值，[targetMacs] 的 key 会撞成同一串
+            sMacSrc = "";
+            sMac = null;
+            return null;
+        }
         if (src.equals(sMacSrc)) {
             byte[] cached = sMac;
             if (cached != null) return cached;
@@ -323,6 +334,101 @@ public final class BleEnv {
     public static void invalidateMac() {
         sMacSrc = "";
         sMac = null;
+        sMatSrc = "";
+        sMatMac = null;
+        sTargetsKey = "";
+        sTargets = null;
+    }
+
+    /**
+     * 材料里带的**车机真身 MAC**（云端下发，与广播内嵌 MAC 同一套编号）。
+     *
+     * 【为什么它能免掉"选择车辆BLE"这一步】
+     * {@link BlePayload#matchesMac} 比的**不是** `ScanResult.device.address`
+     * （那是 RPA，10~20 s 换一次），而是广播 manufacturer data 里回嵌的车机真身 MAC。
+     * 这个值就是材料里的 `bluetoothMacAddress` —— 所以**取到材料就等于知道该认哪台车**，
+     * 不需要用户再去列表里手动挑一遍。
+     *
+     * 取不到（没材料 / 材料没带 MAC / 解析失败）返回 null，调用方退回用户手选的那个。
+     */
+    public static byte[] materialMac() {
+        String src;
+        try {
+            src = ConfigStore.INSTANCE.getBleDirectMaterial();
+        } catch (Throwable t) {
+            return null;
+        }
+        if (src == null || src.isEmpty()) {
+            sMatSrc = "";
+            sMatMac = null;
+            return null;
+        }
+        if (src.equals(sMatSrc)) return sMatMac;
+        byte[] parsed = null;
+        try {
+            com.bydhooker.autostart.ble.KeyMaterial m =
+                    com.bydhooker.autostart.ble.KeyMaterial.Companion.parse(src);
+            String mac = (m == null) ? null : m.getBtMac();
+            if (mac != null && !mac.isEmpty()) {
+                // 材料里的 mac 是 12 位无分隔（CCF215BEFBCC），parseMac 只吃 17 位冒号格式；
+                // 不先归一化会恒返回 null ⇒ 材料自带 MAC 的自动认车静默失效。
+                String colon = com.bydhooker.autostart.ble.KeyMaterial.Companion.formatMac(mac);
+                if (colon != null && !colon.isEmpty()) parsed = BlePayload.parseMac(colon);
+            }
+        } catch (Throwable ignored) {
+            // 材料格式变化不影响扫描：解析不出来就当"材料没带 MAC"
+        }
+        sMatSrc = src;
+        sMatMac = parsed;
+        return parsed;
+    }
+
+    /**
+     * 全部可接受的广播目标 MAC：**用户手选 ∪ 材料自带**（去重后）。
+     *
+     * 【为什么是并集而不是覆盖】两边都可能缺：
+     * 还没取过材料 → 只有手选；换了车但没重新手选 → 材料才是新的。
+     * 并集既不动用户已有的选择，又能在用户忘了选（或压根没选）时自动认车。
+     * 匹配本身还有 BYD 广播 + 内嵌 MAC 双重校验，多一个目标不会误连别的设备。
+     *
+     * 返回 null / 空数组 = 一个都没有，调用方按"未配置"处理（不判任何帧）。
+     */
+    public static byte[][] targetMacs() {
+        byte[] user = targetMac();
+        byte[] mat = materialMac();
+        String key = sMacSrc + "|" + sMatSrc;
+        if (key.equals(sTargetsKey)) {
+            byte[][] cached = sTargets;
+            if (cached != null || (user == null && mat == null)) return cached;
+        }
+        byte[][] out;
+        if (mat == null) {
+            out = (user == null) ? null : new byte[][]{user};
+        } else if (user == null) {
+            out = new byte[][]{mat};
+        } else if (java.util.Arrays.equals(user, mat)) {
+            out = new byte[][]{user};
+        } else {
+            out = new byte[][]{user, mat};
+        }
+        sTargetsKey = key;
+        sTargets = out;
+        if (out != null && out.length > 1) {
+            log("BLE_TARGET", "目标 MAC 双源不同 → 两个都认|手选="
+                    + ConfigStore.INSTANCE.getBleMac() + "|材料=" + bytesToMac(mat));
+        }
+        return out;
+    }
+
+    /** 6 字节 MAC → `AA:BB:CC:DD:EE:FF`（只用于日志）。 */
+    private static String bytesToMac(byte[] b) {
+        if (b == null || b.length != 6) return "-";
+        StringBuilder sb = new StringBuilder(17);
+        for (int i = 0; i < 6; i++) {
+            if (i > 0) sb.append(':');
+            sb.append(String.format(java.util.Locale.US, "%02X", b[i] & 0xFF));
+        }
+        return sb.toString();
     }
 
     // ---- 日志：统一走 EventLog（已含 256 KB 轮转 + 导出链），额外做限流 ----

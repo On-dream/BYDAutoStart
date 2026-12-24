@@ -126,26 +126,60 @@ public final class BleScanHook implements XposedInterface.Hooker {
         // 2026-11-26 实车 bug 的一半原因就是这里顺序反了 —— 息屏时 `shouldJudge`
         // 返回 false 直接 return，状态机因此对"车还在播"一无所知，30 s 后被判失联。
         if (!BlePayload.isByd(r)) return;
-        byte[] target = BleEnv.targetMac();
-        if (target == null) return;
-        if (!BlePayload.matchesMac(r, target)) return;
+        // 目标集合 = 用户手选 ∪ 材料自带（见 BleEnv.targetMacs）。
+        // 材料里有车机 MAC 时用户根本不用去"选择车辆BLE"手动挑 —— 授权即认车。
+        byte[][] targets = BleEnv.targetMacs();
+        if (targets == null || targets.length == 0) return;
+        boolean matched = false;
+        for (byte[] t : targets) {
+            if (BlePayload.matchesMac(r, t)) {
+                matched = true;
+                break;
+            }
+        }
+        if (!matched) return;
 
         final boolean screenOn = BleEnv.screenOn();
         final boolean judge = BleConfig.INSTANCE.shouldJudge(screenOn);
         final int rssi = r.getRssi();
         final int enter = BleConfig.INSTANCE.enterFor(screenOn);
         final long now = System.currentTimeMillis();
+        final String addr = r.getDevice() == null ? null : r.getDevice().getAddress();
         BleHitDetector.Verdict v =
                 BleHitDetector.INSTANCE.onFrame(now, rssi, enter, judge);
 
+        // ★ P2（docs/110 §4.1 / §15.4）：**认出车就通知一次预热**，不等阈值。
+        //
+        // 放在 `if (v.hit)` **之前**、且对每一帧都调：预热建连不看 RSSI（2026-12-13 用户
+        // 取消预热阈值），"什么时候建连"由 BleDirect 判 —— 已有会话 / 冷却期内都是空操作。
+        // 这条分支不改变任何既有判定结果，只是多给上层一次"我看到车了"的通知。
+        //
+        // 【为什么这里用 `nightBlocked()` 而不是 `judge`】`judge` 含"会话内夜豁免"，
+        // 拿它来放行预热会变成自我续命：会话内 judge=true ⇒ 冷却一过就再建连 ⇒ 整夜
+        // "连 60s、断 60s"，正好是豁免想避免的那件事。预热是**开启新会话**，夜间就该停；
+        // 豁免只覆盖"已经开始的会话"（判定侧见 `BleConfig.shouldJudge`）。
+        if (!BleConfig.INSTANCE.nightBlocked()) BleLocalExec.onSighting(now, addr, rssi);
+
+        // ★ 6.1.27：解锁门禁基线（不唤醒、单次）。预热时机 = 状态机 IDLE 且 rssi < enter 的第一帧
+        //   （每轮靠近只取一次；取到/失败后本轮不再取，跌破 exit / 断帧复位时清槽）。
+        if (!v.getHit() && v.getState() == BleHitDetector.State.IDLE
+                && judge && rssi < enter && rssi >= BleConfig.INSTANCE.exitFor(enter)
+                && !BleConfig.INSTANCE.nightBlocked()) {
+            BleStatusCache.beginOnceNoWake(BleStatusCache.ONCE_UNLOCK, "预热（rssi<enter）");
+        }
+
         if (v.getHit()) {
+            // 新一次靠近：清落锁基线槽；若本轮之前没预热过（首帧直接达标）此刻取一次解锁基线。
+            BleStatusCache.resetOnce(BleStatusCache.ONCE_LOCK, "新命中");
+            BleStatusCache.beginOnceNoWake(BleStatusCache.ONCE_UNLOCK, "首帧直接达标");
             BleEnv.log("BLE_HIT", "命中|rssi=" + rssi + "|enter=" + enter
                     + "|exit=" + BleConfig.INSTANCE.exitFor(enter)
                     + "|屏=" + (screenOn ? "亮" : "灭")
                     + "|口袋=" + ConfigStore.INSTANCE.getBlePocket());
-            // 是否下发交给执行层（BleLocalExec.runFlow）：那里会做**车速校验**
-            // （4.6.0 起默认常开，speed > 2 km/h 不解锁）。
-            final boolean accepted = BleLocalExec.onHit(now);
+            // 是否下发交给执行层：**6.1.0 起只有本地直连一条路**
+            // （云端解锁链 `runFlow` 已整段删除，docs/110 §12）。本地没接管就不下发，
+            // 判据由本地会话负责（车机 BT / 档位 == P，读本地状态帧，不联网）。
+            final boolean accepted = BleLocalExec.onHit(now, addr);
             // 离车落锁（4.3.0）：命中这一刻就开一个新会话并起 18 s 计时 ——
             // 不能等"下一帧"，因为解锁后立刻走开就再也不会有帧来了。
             //
@@ -156,23 +190,34 @@ public final class BleScanHook implements XposedInterface.Hooker {
                 BleAutoLock.onUnlocked();
             } else {
                 BleEnv.log("BLE_SKIP", "命中未投递（上一次下发还在跑）→ 不重置落锁会话");
+                // 6.1.9：指令没出网卡 ⇒ 回滚 TRIGGERED（否则本趟再也不判解锁）。
+                // 闸门拦下（档位/车机 BT）不算这里 —— 那条路 accepted=true，按设计留在 TRIGGERED。
+                try {
+                    com.bydhooker.autostart.core.BleHitDetector.INSTANCE.onUnlockNotSent();
+                } catch (Throwable ignored) {
+                }
             }
             return;
         }
 
-        // 只在"还没解锁（IDLE）且人还在走近（rssi < enter）"时预热车况基线（docs/49 §9.3）：
-        //   · 已解锁/在车里（TRIGGERED）⇒ 一次都不查；
-        //   · 人已经在阈值以上（马上要命中）⇒ 也没必要查，查完也来不及用；
-        //   · 只有"感受到车、但还没到门口"这一段是预热的窗口 —— 走到门边时基线已就绪。
-        // 命中那一帧不预热：runFlow 会自己走段二（有基线直接用，没有就唤醒等帧）。
-        // 5.0.9：`judge=false`（夜间未开夜间可用）时预热同样没意义 —— 这一帧不可能命中，
-        // 不该为了一个不会发生的解锁去发云端请求。
+        // ★ P4（docs/110 §5.1 / §15.4）：**广播口径**跌破 A 时，建连去确认"是不是真的在走开"。
         //
-        // 2026-12-06（docs/67 段一）：`startPrewarm()` **拿到第一帧可用即停**，
-        // 不再按数据龄反复刷新；已有未消费的基线时它是空操作（只读几个 volatile）。
-        if (judge && v.getState() == BleHitDetector.State.IDLE && rssi < enter) {
-            BleStatusCache.startPrewarm();
+        // 只在「本次会话由我们解锁（TRIGGERED）」且「开了离车落锁」时才做 ——
+        // 用户自己开的车、自己锁的车不归我们管（docs/50 第一道闸门同款）。
+        // 判据本身不在这一层：A 只是"值得建连"的阈值，真正的离开证据是连接态的
+        // 3 帧递减趋势（LEAVE_CHECK）；所以这里不产生任何下发动作。
+        if (v.getState() == BleHitDetector.State.TRIGGERED
+                && rssi < BleConfig.INSTANCE.leaveAFor(enter)) {
+            // ★ 6.1.27：落锁门禁基线 —— 强度低于离开阈值（A）时取一次（不唤醒）。
+            BleStatusCache.beginOnceNoWake(BleStatusCache.ONCE_LOCK, "离开阈值（rssi<A）");
+            BleLocalExec.onLeaving(now, addr);
         }
+
+        // ★ 2026-12-14：云端车况基线预热（`BleStatusCache.startPrewarm()`）**已删除**。
+        //
+        // 它唯一的下游是云端解锁链（`BleLocalExec.runFlow`）—— 那条链在本分支已整段移除
+        // （`docs/110` §12：解锁不回落云端）。留着它等于每次走近都白花一次云端请求。
+        // 云端只保留**落锁兜底**，那条链自己会 `wakeAndAwait` 取车况，不需要预热。
 
         // 复位（gap 断帧 / 单帧 < exit）已由状态机自己记日志（BLE_GAP_RESET / BLE_DISARM），
         // 这里不再重复打一行；但它是"人已离开"最直接的证据，立刻触发落锁（不等 18 s 计时）。
@@ -181,6 +226,11 @@ public final class BleScanHook implements XposedInterface.Hooker {
         //   · reset = gap 30 s（唯一的状态复位）
         // 二者都立刻触发落锁判定，不等 18 s 计时。
         if (v.getLeft() || v.getReset()) {
+            if (v.getLeft()) {
+                // 首帧直接跌破 exit（此前没有 rssi<A 的预热帧）也要能取到落锁基线。
+                BleStatusCache.beginOnceNoWake(BleStatusCache.ONCE_LOCK, "首帧直接达标落锁阈值");
+            }
+            BleStatusCache.resetOnce(BleStatusCache.ONCE_UNLOCK, "离开/复位");
             BleAutoLock.onLeftConfirmed(v.getReset()
                     ? "状态机判定已离开（断帧复位）"
                     : "状态机判定已离开");

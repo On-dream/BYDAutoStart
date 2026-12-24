@@ -1,5 +1,6 @@
 package com.bydhooker.autostart.crypto
 
+import com.bydhooker.autostart.ble.KeyMaterial
 import com.bydhooker.autostart.core.EventLog
 import org.json.JSONObject
 import java.nio.charset.StandardCharsets
@@ -226,6 +227,201 @@ object WatchQrAuth {
                 StandardCharsets.UTF_8))
         } catch (t: Throwable) {
             EventLog.warn("AUTH", "vehicleInfo respondData 解密失败：" + t.javaClass.simpleName)
+            null
+        }
+    }
+
+    // ───────────── 钥匙材料（getWatchBlueInfo） ─────────────
+
+    /**
+     * 手表域下的材料路径候选（官方是**逐条试**出来的，见 qinl `DK_PATHS`）。
+     *
+     * 为什么必须列多条：qinl 实测 `/discern/...` 在主域下回 `code=2 网络繁忙`
+     * （= 该前缀下没有这个服务），换前缀才通。我们走的是**手表域名**（有手表 token），
+     * 所以候选都以 `/watch/` 开头；哪条通就用哪条，并把命中的那条记进日志。
+     */
+    private val P_BTKEY_CANDIDATES = listOf(
+        "/watch/discern/bluetooth/getWatchBlueInfo",
+        "/watch/vehicle/discern/bluetooth/getWatchBlueInfo",
+        "/watch/app/discern/bluetooth/getWatchBlueInfo",
+    )
+
+    /**
+     * 取蓝牙钥匙材料。
+     *
+     * ⚠ 这是本方案里**唯一靠"试"的接口**：请求体字段与签名口径没有文档（qinl 只在主域
+     * 用普通登录会话调过），所以这里沿用已经跑通的 `getVehicleInfo` 同一套内层构造，
+     * 并按候选路径逐条试。**失败必须把 code/message 原样写进日志** ——
+     * 否则在车库里只能看到"取材料失败"，无从判断是路径不对还是字段不对。
+     *
+     * 返回的 `note` 一定要往日志里写：材料"能用但可疑"（缺 keyNo/缺 MAC）时，
+     * 现场的失败形态和"没有材料"完全一样。
+     */
+    fun fetchKeyMaterial(
+        encryToken: String,
+        signToken: String,
+        wi: String,
+        identifier: String,
+        identifierType: String,
+        vin: String,
+        vehicleBrand: String,
+        appChannel: String,
+    ): KeyMaterial.Result {
+        val tmpCred = com.bydhooker.autostart.model.Credential(
+            watchImei = wi, signToken = signToken, encryToken = encryToken,
+            passWord = "", vin = vin, identifier = identifier,
+            identifierType = identifierType, vehicleBrand = vehicleBrand,
+            appChannel = appChannel, autoType = null, tboxVersion = null,
+            acquireTokenTimestamp = 0L,
+        )
+        val inner = try {
+            val (s, _, _) = WatchRequest.buildInnerRaw(
+                listOf(
+                    "appVersion" to "570",
+                    "softType" to "0",
+                    "terminalType" to "0",
+                ),
+                tmpCred,
+                withAppChannel = true,
+            ) ?: return KeyMaterial.Result(null, "内层构造失败（凭据不全）")
+            s
+        } catch (t: Throwable) {
+            return KeyMaterial.Result(null, "内层构造异常：${t.javaClass.simpleName}")
+        }
+
+        var lastNote = "所有候选路径都没通"
+        for (path in P_BTKEY_CANDIDATES) {
+            val json = send(path, inner, wi) ?: run {
+                EventLog.warn("AUTH_BTKEY", "$path 请求/解密失败")
+                lastNote = "$path 请求失败（网络或信封解密）"
+                null
+            } ?: continue
+
+            val code = json.opt("code")
+            // ★ 6.0.0（2026-12-10 实车日志）：这个端点同时给两份数据 ——
+            //   ① 明文 `data`：精简版，只有 21 个状态字段，**没有 dk**（实车已证）；
+            //   ② 加密 `respondData`：完整材料。`send()` 里用 **wi** 派生 key 解它，
+            //      实车必报 BadPaddingException（口径不对）；用 **encryToken** 才可能解开。
+            //   所以这里先按 encryToken 试完整份，解不开再退回明文那份（legacy 材料够用）。
+            val full = decryptRespond(json, encryToken)
+            val plain = decryptDataField(json, encryToken)
+            val dataObj = full ?: plain
+            if (dataObj == null) {
+                EventLog.warn(
+                    "AUTH_BTKEY",
+                    "$path 无 data|code=$code msg=${json.opt("message")} keys=${json.keys().asSequence().toList()}"
+                )
+                lastNote = "$path 回 code=$code，无 data（可能路径不对或需主域会话）"
+                continue
+            }
+            val src = if (full != null) "respondData(encryToken)" else "data(明文)"
+
+            // ★ 6.0.0：材料**成功**时也要把字段名记下来。
+            //   原因：legacy 握手要 uid11（11 位车主手机号），而这份材料里到底有没有这个字段，
+            //   目前只有"我们映射的几个 key"这一层信息 —— 映射不到就只能说"没有"，无法区分
+            //   "云端真没给"与"我们没找对字段名"。把 key 全列出来，这两者一次就能分辨。
+            val allKeys = dataObj.keys().asSequence().toList()
+            val phoneLike = allKeys.filter {
+                it.contains("phone", true) || it.contains("mobile", true) ||
+                    it.contains("userName", true) || it.contains("account", true)
+            }
+
+            // ★ 2026-12-10（qinl 3.16.19 phoneCandsOf 移植）：键直取落空时对响应全文
+            //   正则抓 11 位号作 uid11 兜底 —— qinl 原话「纯扫码即可拿到 uid11、
+            //   不需要用户输入任何信息」靠的就是这条。
+            val result = KeyMaterial.from(
+                { key -> deepFind(dataObj, key) },
+                dataObj.toString(),
+            )
+            val m = result.material
+            // ★ 2026-12-10（qinl 扫码线实证 + 车机 code=40 实车）：getWatchBlueInfo 的 21 个
+            //   字段里**没有**手机号（实车 phoneLike=[]）。车机认的 uid11（车主号）挂在
+            //   **getVehicleInfo** 的 vehicleInfo/vehicleBasic 里（qinl PHONE_KEYS：
+            //   shared_bt_phone 是实测真名）。车机 isUserInfoAuthPass=40 = 不认这个号，
+            //   所以这里必须去车辆信息里把真号挖出来，而不是拿登录手机号兜底。
+            var viNote = ""
+            if (m != null && m.phone == null) {
+                try {
+                    val vi = getVehicleInfo(
+                        encryToken, signToken, wi, identifier, identifierType,
+                        vin, vehicleBrand, appChannel,
+                    )
+                    if (vi == null) {
+                        viNote = "|vehicleInfo 未取到"
+                    } else {
+                        val viRes = KeyMaterial.from({ k -> deepFind(vi, k) }, vi.toString())
+                        val viPhone = viRes.material?.phone
+                        if (viPhone != null) {
+                            val merged = KeyMaterial(
+                                family = m.family, dkHex = m.dkHex, keyNo = m.keyNo,
+                                btMac = m.btMac, pwd = m.pwd, proto = m.proto,
+                                protoState = m.protoState, authNumber = m.authNumber,
+                                phone = viPhone, raw = m.raw,
+                            )
+                            EventLog.info(
+                                "AUTH_BTKEY",
+                                "uid11 取自 vehicleInfo|" + viPhone.take(3) + "****" + viPhone.takeLast(4) +
+                                    "|keys=" + vi.keys().asSequence().toList()
+                            )
+                            return KeyMaterial.Result(merged, result.note + "|uid11←vehicleInfo")
+                        }
+                        viNote = "|vehicleInfo 无手机号(keys=" + vi.keys().asSequence().toList() + ")"
+                    }
+                } catch (t: Throwable) {
+                    viNote = "|vehicleInfo 异常：" + t.javaClass.simpleName
+                }
+            }
+            EventLog.info(
+                "AUTH_BTKEY",
+                "$path 命中|来源=$src|" + (m?.toString() ?: "字段全空") + "|note=" + result.note + viNote
+            )
+            EventLog.info(
+                "AUTH_BTKEY",
+                "$path 字段|keys=$allKeys|类手机号字段=$phoneLike"
+            )
+            if (m != null && m.valid) {
+                return KeyMaterial.Result(m, result.note)
+            }
+            // 命中路径但材料不合格：把这棵树的顶层键记下来，下次就知道该去哪一层找
+            lastNote = "$path 回 data 但材料不完整（${m?.missing ?: "无字段"}）" +
+                "|来源=$src|keys=${dataObj.keys().asSequence().toList()}"
+            EventLog.warn("AUTH_BTKEY", lastNote)
+        }
+        return KeyMaterial.Result(null, lastNote)
+    }
+
+    /**
+     * 用 `encryToken` 解 `respondData`（完整材料）。解不开返回 null，绝不抛。
+     *
+     * 为什么不复用 [send] 的结果：`send()` 用 **wi** 派生 key，实车对 getWatchBlueInfo
+     * 恒定 BadPaddingException（2026-12-10 日志）。两个 key 只能都试，试出来的结果
+     * 才决定"有没有 dk"这个事实 —— 而它直接决定走 DK 还是 legacy。
+     */
+    private fun decryptRespond(json: JSONObject, encryToken: String): JSONObject? {
+        val rd = json.optString("respondData", "")
+        if (rd.isEmpty()) return null
+        return try {
+            val plain = InnerCipher.aes256CbcDecrypt(rd, InnerCipher.deriveKey(encryToken))
+            JSONObject(String(plain, StandardCharsets.UTF_8))
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    /** 取 `data`：优先用 [send] 已解出的，其次按 `encryToken` 解 `respondData`（同 getVehicleInfo）。 */
+    private fun decryptDataField(json: JSONObject, encryToken: String): JSONObject? {
+        (json.opt("data") as? JSONObject)?.let { return it }
+        val rd = json.optString("respondData", "")
+        if (rd.isEmpty()) return null
+        return try {
+            JSONObject(
+                String(
+                    InnerCipher.aes256CbcDecrypt(rd, InnerCipher.deriveKey(encryToken)),
+                    StandardCharsets.UTF_8,
+                )
+            )
+        } catch (t: Throwable) {
+            EventLog.warn("AUTH_BTKEY", "respondData 解密失败：" + t.javaClass.simpleName)
             null
         }
     }

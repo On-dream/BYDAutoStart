@@ -84,8 +84,16 @@ object BleScanner {
      * 扫 [durationMs] 毫秒，返回「全场 RSSI 前 7 里的 BYD 设备」（按强度降序）。
      *
      * 不加 filter（要看到全场才知道相对远近），由软件层筛。
+     *
+     * @param targetMac 非空时只认这个 MAC（大写冒号）。绑定模式下**跳过 isByd 过滤** ——
+     *   那个过滤看广播载荷指纹，绑定的车可能因为广播内容变化被误杀；认地址就够了。
      */
-    fun devices(ctx: Context, durationMs: Long = 8000L, onDone: (List<Dev>) -> Unit) {
+    fun devices(
+        ctx: Context,
+        durationMs: Long = 8000L,
+        targetMac: String? = null,
+        onDone: (List<Dev>) -> Unit,
+    ) {
         val ad = adapter(ctx)
         if (ad == null || !ad.isEnabled || !hasPermission(ctx)) {
             main.post { onDone(emptyList()) }
@@ -137,14 +145,17 @@ object BleScanner {
                 scanner.stopScan(cb)
             } catch (_: Throwable) {
             }
-            val top = acc.entries
+            val all = acc.entries
                 .map { e ->
                     val (n, r, b) = e.value
                     Dev(name = n.ifEmpty { "未知设备" }, mac = e.key, rssi = r, isByd = b)
                 }
                 .sortedByDescending { it.rssi }
-                .take(7)
-                .filter { it.isByd }
+            val top = if (targetMac != null) {
+                all.filter { it.mac.uppercase() == targetMac }.take(3)
+            } else {
+                all.take(7).filter { it.isByd }
+            }
             onDone(top)
         }, durationMs)
     }

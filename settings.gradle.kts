@@ -3,7 +3,9 @@
 // 本骨架本轮不执行 assemble（占位版本无法解析），待回拍板锁定后再跑。
 pluginManagement {
     repositories {
-        // 仓库地址按实际可达配置【不知道·未验证可达性】，此处只用官方标准地址
+        // 2026-12-18（miuix rc06 迁移）：dl.google.com 直连本机超时（foundation-android 1.13.0 拉取 Read timed out），
+        // 阿里云 google 镜像实测同构件 HTTP 200 → 放在 google() 之前（Gradle 按声明顺序取第一个命中）。
+        maven("https://maven.aliyun.com/repository/google")
         google()
         // 2026-11-09（Step 2G）：Maven Central 直连本机返回 **403**
         // （"This IP has been blocked for excessive or automated consumption of Maven Central"，
@@ -19,6 +21,8 @@ pluginManagement {
 dependencyResolutionManagement {
     repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
     repositories {
+        // 2026-12-18：阿里云 google 镜像优先（见上 pluginManagement 注记）。
+        maven("https://maven.aliyun.com/repository/google")
         google()
         maven("https://maven.aliyun.com/repository/public")
         mavenCentral()

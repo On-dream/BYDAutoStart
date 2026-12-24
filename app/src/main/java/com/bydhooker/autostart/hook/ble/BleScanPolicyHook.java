@@ -222,9 +222,13 @@ public final class BleScanPolicyHook {
                             // 系统该停还是停 —— 不改夜间省电原则，只多扫"这趟车"。
                             //
                             // 用户 2026-12-01 明确：不加上限（在车里坐一夜就一直扫）。
+                            //
+                            // ★ 2026-12-14：判据从"状态机 TRIGGERED"扩成 `inSession()`
+                            //   ——本轮的预热 / 门窗口 / 离开确认也是"我们的会话"，
+                            //  只续扫不判解会变成"还在扫但永不解锁"的半截状态。
+                            //   判定侧（BleConfig.shouldJudge）用的是同一个判据，两处不会再分叉。
                             if (com.bydhooker.autostart.core.BleHitDetector.INSTANCE
-                                    .currentState()
-                                    == com.bydhooker.autostart.core.BleHitDetector.State.TRIGGERED) {
+                                    .inSession()) {
                                 return Boolean.TRUE;
                             }
                         } catch (Throwable ignored) {

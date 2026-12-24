@@ -376,29 +376,115 @@ android {
         //   只读不催 → 拿到有效车况（time>0 且门/锁不缺，与开窗同口径）或满 10 s → 轮间
         //   地板（设置页「轮询间隔」2.5 s，从**上一次真实触发**算，F3 同源）→ 下一轮。
         //   基线**不刷新**（用户明确）；车端沉默时满 10 s 换号重来，不会卡死。
-        // 5.1.19（2026-12-10 00:0x）：BLE 两个解锁阈值滑块上界 -60 → **-50**（用户要求）——
-        //   原来是「-59~-40 那段实际不可用」才收到 -60；贴车实测 -44~-52，放到 -50 后
-        //   用户可以把要求收紧到「必须贴到车边才解锁」。写盘夹取一并从 coerceIn(-90,-60)
-        //   放宽到 (-90,-50)，否则 UI 能拖到 -50 但落盘被夹回 -60、滑块与生效值分叉。
-        //   落锁阈值上界仍动态跟随 `enter - 1`，无需改动；存量值都 ≤ -60，不需要迁移。
-        // 5.1.20（2026-12-14 20:1x）：「落锁下电」开关改名**「落锁下电关窗」**并接关车窗指令
-        //   （用户要求；小字文案不动）—— 打开该开关时，下电（CLOSEAIR）指令发出 **1 s** 后
-        //   接一条 `CLOSEWINDOW`（关车窗）。命令字来自车控 App qinl 源码 `WatchCloud.CMD_TYPE`
-        //   `windows→CLOSEWINDOW`（`air_vent→DOWNWINDOW` 是降窗，别混）；云端关窗有
-        //   「车辆已熄火」前置（官方 App 联动步骤实证），故恒排在下电之后、间隔从发出时刻算。
-        //   仅 UI 标题与新增下发链路，无 prefs/键位变更，存量开关状态无缝继承。
-        // 5.2.0（2026-12-14 20:4x，用户定为次版本号）：车机 BT 抑制勘误修复（用户要求复核 OS3 适配时揪出，docs/79 §10）——
-        //   原实现 `BluetoothManager.getConnectedDevices(profile)` 聚合 8 profile 是**错的 API**：
-        //   AOSP 该方法只收 GATT/GATT_SERVER，其余 7 个必抛 IllegalArgumentException 被吞，
-        //   车机走 HFP ⇒ state() 恒 DISCONNECTED，三条链的抑制从未生效（OS3/OS4 同）。
-        //   改为 `BluetoothDevice.isConnected()`（按车机 MAC 判 ACL 链路，A 案）；OS3 适配
-        //   （BleTargets 类名 / bluetooth_restricte_state / uid 1002 白名单）经 OS3.0.314.0
-        //   实包核对全部正常。docs/79 补 §10 勘误。
-        // 5.2.1（2026-12-24 00:4x）：车机 BT 判定按 feature/ble-direct-v6 6.3.9 再对齐（docs/79 §10.4）——
-        //   ① 首选反射无参 isConnected() 直接开/关；② 仅反射抛异常才回落 8-profile 循环兜底；
-        //   去掉带参 isConnected(int) 分支（12-23 实测无参反射可用，dead code）；禁 pstate（会假阴性）。
-        versionCode = 553
-        versionName = "5.2.1"
+        // 6.0.0（docs/109）：BLE 本地直连 + 探针。versionCode 与版本名对齐（6.0.0 → 600）。
+        // 提号的原因很实际：设备上已装 5.1.19（549），若仍用 548 只能 -d 降级安装，
+        // 会让设备版本号倒退；改到 600 后是正常覆盖，prefs/凭据全部保留。
+        // 6.1.0（docs/110 + docs/111）：靠近解锁改「预热建连 + 连接态判据」，
+        // 含门窗口上电、连接态三帧递减落锁、20 s 云端兜底、会话内夜豁免。
+        // 6.1.1（docs/111 §8）：本分支不再保留云端解锁链（只留落锁兜底）；
+        // 探针卡默认隐藏（连点「重新读取」5 次揭示）；关直连开关时拆会话。
+        // 6.1.2（docs/111 §9）：删掉「启用本地直连」开关 —— 本地直连就是 BLE 的实现，
+        // 随「BLE解锁」总开关生效，探针不得影响基础功能。
+        // 6.1.3（docs/111 §10）：命中守卫前置（防"状态已 TRIGGERED 但什么都不做"）；
+        // 日志瘦身 + 省略自报，关键帧全留（07:53 通勤因日志被裁而查不到现场）。
+        // 6.1.4（docs/111 §11）：20s 兜底计时器自续命 + 断开时重武装；A 缺省 enter-2；
+        // 回执只认 0x24。上电 0x02 经 qinl 源码确认 legacy 车机不支持（待用户定口径）。
+        // 6.1.5（docs/111 §12）：拉门后发送改成「上电 0x02 / 开空调 getCtrlTurnOnAC」二选一，
+        // legacy 默认开空调（0x02 车机不认；开空调 = 上电+开空调）；码表运行时取并落日志。
+        // 6.1.6（docs/111 §13）：上电只走云端 RUNENGINENODRIVE（qinl 对 legacy 也强制云端）；
+        // 删开空调选项；复核改本地 powerGear=3（超时对标 DEF_VERIFY_TIMEOUT_MS_M2）；
+        // 超级岛补齐直连链路（解锁三件套 + OPEN/SEND/VERIFY 序列）；bleAutoPower 成为真闸门。
+        // 6.1.7（docs/111 §14）：自动上电未开时解锁确认后立即断连（门窗口无意义）；探针豁免。
+        // 6.1.8（docs/111 §15）：so 解包加载的 W^X 修复（解出后 setReadOnly 再 load）——
+        // Android 10+ 拒载可写文件，此前恒失败、全靠 loadLibrary 兜底（装完不重启蓝牙即碎）。
+        // 6.1.9（docs/111 §16）：岛 ts 改墙钟（探针事件曾全被守卫丢弃）；软件兜底帧改原厂
+        // 格式（唤醒 7B 5A A5）；解锁未发出回滚 TRIGGERED；so 加载顺序 loadLibrary 优先。
+        // 6.1.10（docs/111 §17）：僵尸连接治理——认证失败/挂起指令作废即拆链；
+        // 建连→认证 90s 硬上限（18:51 会话活了 39 分钟的根治）。
+        // 6.1.11（docs/111 §18）：常驻离开检查（链路 RSSI 跌破 B 拉起 LEAVE_CHECK，
+        // 解锁真下发过才接）；趋势判据改「末帧<B + 3 帧递减 + 跨度≥2s」；环形缓冲常驻滚动。
+        // 6.1.12（docs/111 §19）：「落锁下电」→「落锁下电关窗」——下电指令发出 1s 后
+        // 接关窗（本地 0x0c / 云端 CLOSEWINDOW 双通道）。
+        // 6.1.13（docs/111 §20，12-15 早晨复盘）：release 缺 SignCheck（R8 裁剪）→ so 造帧全挂；
+        // proguard keep 两个桩类 + 造帧异常打 message + 认证重试用尽回滚 TRIGGERED + 删除软件兜底帧。
+        // 6.1.14（docs/111 §21，12-15 上午复盘）：状态订阅按 qinl 节拍续订（0.8/12/45/150/300s，
+        // interval 4/5 交替）修「开门在盲区没上电」；岛对齐云端（OPEN 带 deadline、仅解锁三件套
+        // 在自动上电开启时静默、VERIFY_OK/UNLOCK_OK 传真实 elapsed）；状态帧变化全字段可观测。
+        // 6.1.15（docs/111 §22）：日志清理——首帧门位改「初始门位」；0x24 回执去掉不适用的门位解析噪声。
+        // 6.1.16（docs/111 §23）：解锁后等待开门窗口接设置页「等待窗口」滑块（windowSeconds）。
+        // 6.1.17（docs/111 §24）：握手超时走 tick 路径时也消费 FSM outcome（此前只有 onNotify 读 result，
+        // 超时失败不重试、干等 12s/90s 才收尾）；抽出 handleAuthOutcome 供两条路径共用。
+        // 6.1.18（docs/111 §25）：写回调失败带 status 日志 + 失败计数；认证期提连接优先级 HIGH、
+        // 认证通过降回 BALANCED（qinl 3.20.44 同款）。
+        // 6.1.19（docs/111 §26，12-15 晚复盘）：状态帧按语义签名去重（0x23 滚动尾巴不再每帧刷日志，
+        // 恢复 256KB events.log 留存量）；已解锁态（TRIGGERED）跳过预热建连，只由广播 RSSI < A
+        // 的离开确认拉起 LEAVE 建连（修「行驶中每 2 分钟预热 + 窗口到期断开后冷却挡住本地离开建连」）。
+        // 6.1.20（docs/111 §27）：删除硬编码手机号 uid11 兜底（LegacyNear / BleProbeRunner 不再有
+        // FALLBACK_UID11；三处来源都缺时直接判材料不足/报错）；探针 userId 矩阵的真号换占位号。
+        // 6.1.21（docs/111 §28）：BLE 页新增「蓝牙进程」卡 + 一键重启蓝牙进程按钮
+        // （RootShell 执行 killall com.xiaomi.bluetooth，系统自行拉起，无需 adb/整机重启）。
+        // 6.1.22（docs/111 §29，12-16 早晨通勤复盘）：
+        //  1) 离开趋势判据：RSSI 缓冲 10 帧(5s)，在缓冲里抽 3 帧（含末帧、容差 1dB、跨度 ≥2s），
+        //     修「只留 3 帧 → 跨度恒 1s < 2s → 本地落锁永不成立」；
+        //  2) LEAVE_CHECK 主动断开（Normal）不再触发云端兜底（只有真断链才兜）；
+        //  3) 本地落锁 / 云端兜底登记 BleAutoLock 已尝试，消除断帧 20s 再补发一次的重复落锁。
+        // 6.1.23（docs/111 §30，12-16 15:14 再次 0 通知复盘）：
+        //  1) 解锁未发出回滚命中时同步 BleAutoLock.reset()（不再走远后幽灵云端 LOCKDOOR）；
+        //  2) REAUTH_WAIT_MS 12s→24s（让 3 次握手重试跑满，不再第 2 次跑到一半被作废）；
+        //  3) 预热建连前异步打一发云端唤醒 remoteAwakeRequest（休眠车机认证不应答，车醒即应答）。
+        // 6.1.31（docs/113 方案B）：DK / legacy 业务编排统一到 BleFlow + FamilyPort；
+        //  legacy 行为零变化（LegacyPort 转发 LegacyNear/探针）；DK 复用同一份闸门/云端兜底/
+        //  重连闭环/门窗口上电/离车落锁链/岛，并启用 DK 预热会话与 0x24 回执官方解析。
+        // 6.1.32（docs/113 Phase 4）：门窗口/上电/本地复核、离车落锁链、云端兜底 pending 闭环
+        //  整体抽成共享控制器（DoorPowerFlow/LeaveLockFlow/BleIslands），legacy 探针与 DK 共用
+        //  同一份；LegacyDirectProbe/LegacyNear 不再保留重复业务实现；落锁门禁决策统一 lockVerdict。
+        // 6.1.33（docs/116）：DK 接入连接态 RSSI 三帧递减离开确认 —— BleSessionManager 默认按
+        //  legacy 同口径（tick 500ms 节流 requestRssi + onRssi 每 4 条一行 + 常驻滚动喂帧）；
+        //  LeaveTrend/LeaveCheckFlow 从探针抽出与 DK 共用；DK 已解锁且跌破 B 自动拉起 LEAVE_CHECK。
+        // 6.1.34（docs/117）：修复本地落锁成功却留存「锁车下电失败」通知 —— LOCK_REPORT 成功时
+        //  failKind 必须显式写空串（BleIslands 传 ""、IslandEvent.bundle 补写、IslandController
+        //  缺省值仅 LOCK_FAIL 用 FK_BOTH，LOCK_REPORT 缺省空串）。
+        // 6.2.0（docs/118）：模块 UI 迁移 miuix 0.9.5-rc06（Kotlin 2.5.0）+ 图标换 miuix-icons-symbol
+        //  （旧 miuix-icons / miuix-glass-icons 在 rc06 已删除）；AboutPage backdrop 改 backgroundColor。
+        // 6.2.1（docs/118 §6，真机回归修复）：切页后顶栏模糊丢失 —— 4 个 Tab 原来共用一份
+        //  MiuixScrollBehavior，改按页独立（每页一份 behavior + 自己的 nestedScroll，顶栏跟随 targetPage）。
+        // 6.2.2（docs/119，性能）：冷启动后首次点底栏掉帧 —— ①设置页首次组合从「首次翻页动画中途」
+        //  挪到冷启动（beyondViewportPageCount 2→3）；②targetPage 包 derivedStateOf 且只在 topBar
+        //  重组作用域读（原来每帧重组整个 MainEntry）；③isContentScrolled 包 derivedStateOf。
+        // 6.2.3（docs/120，连点修复）：连点底栏（首页/设置来回点）选择球异常跳动 —— 旧
+        //  springAnimateToPage 被新 scroll 取消后其 finally 仍写 isNavigating=false/barIndex=旧
+        //  settledPage → 中间页逐页带偏指示球。改 navJob 显式取消 + finally isActive 才收尾。
+        // 6.2.4（docs/121，方案 B）：删除 BLE 直连探针（卡/引擎/导出/离线校验），
+        //  钥匙材料缺失改由 BleMaterialSync 在启动/回前台/开开关/授权完成时后台自动补齐。
+        // 6.2.5（docs/122，体积）：META-INF 下 5 份完全相同的 androidx LICENSE.txt 只保留 1 份，
+        //  去重 4 份（release 压缩后约省 14 KB）。
+        // 6.2.6（docs/123，握手等待）：legacy 版本帧单次 6 s → 9 s（3 次尝试 ≈ 30 s，REAUTH_WAIT 24→36 s）；
+        //  DK 路径 AuthTuning 单次应答等待统一到 9 s（生产初始值 productionDefaults）。
+        // 6.2.7：「选择车辆BLE」默认采用授权材料里的 bluetoothMacAddress（bleMac 为空时自动采纳，不覆盖手选）。
+        // 6.2.8（docs/124）：删 BLE 页「蓝牙进程/一键重启蓝牙进程」卡片；设置页顶栏右上角加
+        //  KernelSU 同款电源按钮 + GlassIconDropdownMenu：杀死比亚迪APP / 重启系统界面 /
+        //  重启小米智能卡 / 重启蓝牙（菜单 UI 在 ui/SystemOpsMenu.kt）。
+        // 6.3.0（docs/125）：三击电源键链路的自动上电开关/模式与 APP 方案剥离
+        //  （tripleAutoPower / triplePowerMode，config.txt 同步下发；存量首次继承 APP 配置），
+        //  首页新增「三击电源键解锁自动上电」卡（仅设置页三击开关打开时可见）；
+        //  不 Hook 官方 App 时其余链路（NFC / 三击 / BLE / 授权）照常工作。
+        // 6.3.1（docs/126）：BLE 页文案调整 + 去掉「断连冷却」滑块（固定 60 s）；
+        //  「选择车机蓝牙」未选时提示「请选择车机媒体蓝牙」；BLE 上电卡去小字、模式文案对齐首页。
+        // 6.3.2（docs/127）：「了解本APP」过时文案更新（总开关/云端控车/隐私/耗电/三击卡等），
+        //  BLE 部分简略带过并指向使用须知；BLE 主开关摘要术语修正（车辆 BLE）。
+        // 6.3.3（docs/128）：设置页三击电源键解锁卡就绪态小字改为用户指定文案。
+        // 6.3.4（docs/129）：BLE 页「使用须知」面向普通用户重写（只讲用法/功能/风险，不写原理；
+        //  「落锁下电关窗」命名对齐、去离开触发阈值提及）；docs/ble-guide-copy.txt 同步。
+        // 6.3.5（docs/130）：云端落锁受理/复核成功后 60 s 内抑制本地 LEAVE_CHECK 建连
+        //  （CloudLockGuard；复核失败或重新解锁立即解除）。
+        // 6.3.6（docs/131）：车机 BT 保护排障增强：state() 每次判定落 BLE_CARBT 日志（state/reason/
+        //  lookup/profiles/pstate），并加两级设备级兜底（getRemoteDevice、反射 isConnected）。
+        // 6.3.7（docs/132）：靠近命中解锁改走云端（规避解锁后 30s 未开门自动回锁）；预热握手失败
+        //  不重试不断链 → LINK_ONLY 60s 保持连接仅取 RSSI（M1 开窗/M2 复核顺延）；云端受理后
+        //  已认证会话直接复用、LINK_ONLY 原连接重启握手、AUTHING 拆旧重建；云端失败回退本地；
+        //  落锁恒校验车速。
+        versionCode = 663
+        versionName = "6.3.13"
 
 
         // 体积（2026-11-23）：只保留 arm64-v8a。
@@ -441,6 +527,21 @@ android {
     // 撤销/扩展：改这个列表，加语言只需追加代码，无代码改动。
     androidResources {
         localeFilters += listOf("zh", "en")
+    }
+
+    // 体积（6.2.5）：META-INF 下 5 份 LICENSE.txt 内容逐字节相同（sha256 809fa1ed21），
+    // 各来自不同 AAR 的 META-INF/<group>/<artifact>/LICENSE.txt，不会自动合并。
+    // 只保留 `androidx/annotation/annotation/LICENSE.txt` 一份，其余 4 份在打包时排除。
+    // 注意：只排除这 4 条精确路径，META-INF/xposed/* 等入口声明绝不受影响。
+    packaging {
+        resources {
+            excludes += setOf(
+                "META-INF/androidx/collection/collection/LICENSE.txt",
+                "META-INF/androidx/collection/collection-ktx/LICENSE.txt",
+                "META-INF/androidx/lifecycle/lifecycle-common/LICENSE.txt",
+                "META-INF/org/jetbrains/androidx/lifecycle/lifecycle-common/LICENSE.txt",
+            )
+        }
     }
 
     buildFeatures {
@@ -499,20 +600,21 @@ dependencies {
     // 二维码编码（设置页扫码授权出码；用户拍板 2026-11-08）
     implementation(libs.zxing.core)
 
-    // miuix 0.9.5-beta02（2026-11-21 升级，用户要求「适配最新 beta」）
+    // miuix 0.9.5-rc06（2026-12-18 从 0.9.5-beta02 升级，用户拍板「模块UI迁移至最新版miuix」）
     implementation(libs.miuix.ui.android)
     implementation(libs.miuix.preference.android)
 
-    // 2026-11-09（Step 2G）：官方扩展图标集 —— 底栏「设置」Tab 改用官方 Settings 齿轮。
-    implementation(libs.miuix.icons.android)
+    // 2026-12-18：旧 miuix-icons 在 rc06 已删除 → 官方可变符号图标集 miuix-icons-symbol
+    // （MiuixIcons.Symbol.*；底栏「设置」齿轮、日志/车况行图标等全部改走它）。
+    implementation(libs.miuix.icons.symbol.android)
 
     // 2026-11-21（feature/miuix-0.9.5b-glass）：OS4 玻璃材质组件集。
     // 「全局 glass」「悬浮底栏 IOS-LIKE」「原生 dialog」「原生下拉」全部走这个模块，
     // 不自绘玻璃（用户原话「不要自行搭，全部用 miuix 的」）。
     // 传递引入 miuix-blur（minSdk 33）+ miuix-material + miuix-ui。
     implementation(libs.miuix.glass.android)
-    // 玻璃风格图标集（官方 example 的玻璃返回箭头 MiuixIcons.Glass.ChevronBackward）。
-    implementation(libs.miuix.glass.icons.android)
+    // 2026-12-18：原 miuix-glass-icons（MiuixIcons.Glass.*）在 rc06 已 404 → 删除；
+    // 玻璃返回箭头改用 miuix-icons-symbol 的 MiuixIcons.Symbol.ChevronBackward。
     // 「了解本APP」二级页改用 miuix-nav 真页面栈（用户 2026-11-21 拍板）。
     implementation(libs.miuix.nav.android)
     // 路由栈序列化（@Serializable 注解编译期可见；版本随 miuix-nav 的 pom 实读值 1.13.0）。

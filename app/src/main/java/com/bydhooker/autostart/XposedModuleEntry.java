@@ -602,9 +602,9 @@ public class XposedModuleEntry extends XposedModule {
         final String hostDataDir = "/data/user/0/" + TARGET;
         final File hostFilesDir = new File(hostDataDir, "files");
 
-        // ① 事件日志（宿主 files/bydhooker/）
+        // ① 事件日志（宿主 files/bydhooker/）；6.1.29：官方 App 链路日志缩减到 128 KB
         try {
-            EventLog.INSTANCE.init(hostFilesDir);
+            EventLog.INSTANCE.init(hostFilesDir, 128);
             EventLog.INSTANCE.info("INIT", "BYDAutoStart T05 装配开始（hostDataDir=" + hostDataDir + "）");
         } catch (Throwable t) {
             Log.e(TAG, "init EventLog failed", t);

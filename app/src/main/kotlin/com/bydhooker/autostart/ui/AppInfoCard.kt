@@ -16,8 +16,13 @@ import androidx.compose.ui.unit.dp
 import top.yukonga.miuix.kmp.basic.BasicComponent
 import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.icon.MiuixIcons
-import top.yukonga.miuix.kmp.icon.extended.Tasks
+import top.yukonga.miuix.kmp.icon.symbol.Tasks
+import top.yukonga.miuix.kmp.symbol.toImageVector
 import top.yukonga.miuix.kmp.theme.MiuixTheme
+
+/** miuix rc06：图标已从 miuix-icons 换为 miuix-icons-symbol（`MiuixIcons.Symbol.*`），
+ *  `InfoRow` 仍要 `ImageVector` → 顶层 lazy 一次性物化并缓存（不在重组里重建）。 */
+private val icTasks by lazy { MiuixIcons.Symbol.Tasks.toImageVector() }
 
 /**
  * 应用信息卡（**2026-11-10 新增**，设置页）。
@@ -45,7 +50,7 @@ fun AppInfoCard() {
     // 宿主 App 版本：一次查询即可，remember 避免重组时反复打 PackageManager。
     val bydAppVersion = remember(ctx) { hostAppVersion(ctx) }
     BhCard {
-        InfoRow(MiuixIcons.Tasks, "应用版本", moduleVersionLabel())
+        InfoRow(icTasks, "应用版本", moduleVersionLabel())
         CardDivider()
         InfoRow(MaterialSmartphone, "比亚迪 App 版本", bydAppVersion)
         CardDivider()

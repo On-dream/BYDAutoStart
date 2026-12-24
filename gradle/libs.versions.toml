@@ -27,7 +27,19 @@
 #     （PagerGestureUtilsKt$springAnimateToPage$2），故无需改切页代码。
 #
 # 【不写死猜测值】版本号取自镜像 metadata 实读，非记忆。
-miuix = "0.9.5-beta02"
+#
+# 【2026-12-18 升级：0.9.5-beta02 → 0.9.5-rc06】用户要求「模块 UI 迁移至最新版 miuix」（用户拍板：做在直连线分支）。
+# 依据（全部实读，非记忆）：
+#   · 阿里云 public 镜像 maven-metadata.xml：<latest>/<release> = 0.9.5-rc06（lastUpdated 20261210）；
+#     ui/preference/glass/material/blur/nav/squircle/core/icons-symbol 的 rc06 pom 均 HTTP 200。
+#   · 旧 miuix-icons-android / miuix-glass-icons-android 在 rc06 已 404（官方 0.9.5-rc03 起删除，
+#     由 miuix-icons-symbol 取代）；旧 miuix-shader 本工程未用。
+#   · rc06 pom 实读：kotlin-stdlib 2.5.0、foundation-android 1.13.0、navigationevent-compose-android 1.2.0；
+#     AAR metadata 实读：minCompileSdk=37、minCompileMinorSdk=2（本工程 compileSdk 37.2 已满足）。
+#   · 破坏性（官方 rc06 skill rc06-migration + 本项目迁移试编译 31 条报错实证）：
+#     ① 图标只剩 miuix-icons-symbol（MiuixIcons.Symbol.*，需 toImageVector() 等实体化）；
+#     ② rememberLayerBackdrop 删 onDraw lambda，改 backgroundColor / onDrawUnderlay。
+miuix = "0.9.5-rc06"
 
 # https://repo1.maven.org/maven2/io/github/libxposed/api/102.0.0/api-102.0.0.aar  HTTP 200, 30582 B
 # maven-metadata.xml: <latest>102.0.0</latest> <release>102.0.0</release>
@@ -47,7 +59,10 @@ libxposedService = "102.0.0"
 #   混编绕行（AGP 9 内置 Kotlin 对自定义 Kotlin 目录 classpath 断）：android.builtInKotlin=false + newDsl=false
 #   miuix 0.9.4 = Kotlin 2.4.20 + Compose 1.12.0 构建（Gradle metadata 实测），故 Kotlin 锁 2.4.x
 agp = "9.4.0"
-kotlin = "2.4.21"
+# 【2026-12-18】Kotlin 2.4.21 → 2.5.0：miuix rc06 以 Kotlin 2.5.0 构建（pom: kotlin-stdlib 2.5.0），
+#   2.4.21 读不了 2.5.0 元数据。试编译实证：Kotlin 2.5.0 + AGP 9.4.0 + Gradle 9.7.0 + JDK 26 组合可用
+#   （assembleDebug BUILD SUCCESSFUL）。kotlinCompose / kotlinSerialization 走 version.ref 自动跟随。
+kotlin = "2.5.0"
 gradleWrapper = "9.7.0"
 # composeCompiler：T04 引入 miuix/Compose 时锁定（本批 T03 构建**不含 Compose**）
 
@@ -88,11 +103,11 @@ zxing-core = { module = "com.google.zxing:core", version = "3.5.3" }
 libxposed-api = { group = "io.github.libxposed", name = "api", version.ref = "libxposedApi" }
 miuix-ui-android = { group = "top.yukonga.miuix.kmp", name = "miuix-ui-android", version.ref = "miuix" }
 miuix-preference-android = { group = "top.yukonga.miuix.kmp", name = "miuix-preference-android", version.ref = "miuix" }
-# 2026-11-09（Step 2G）：官方扩展图标集 —— 提供 Settings（齿轮）等 basic 集没有的图标。
-# 【已核实】坐标与 0.9.4 均实测可达：
-#   aliyun public → HTTP 200（pom）；.module 实读确认依赖链仅 miuix-core 0.9.4 + kotlin-stdlib。
-#   注：Maven Central 直连本机返回 403（IP 被限流），故 settings.gradle.kts 已加镜像优先。
-miuix-icons-android = { group = "top.yukonga.miuix.kmp", name = "miuix-icons-android", version.ref = "miuix" }
+# 【2026-12-18 换模块】0.9.5-rc03 起旧 miuix-icons 已删除（rc06 该坐标 404），改用可变符号集
+# miuix-icons-symbol（`MiuixIcons.Symbol.*` / `toImageVector()` / `rememberSymbolPainter`）。
+# 注：miuix-ui 只以 runtime/implementation 传递引入它，本工程源码直接用 `MiuixIcons.Symbol.*` → 必须显式声明。
+# 阿里云 public rc06 pom HTTP 200。
+miuix-icons-symbol-android = { group = "top.yukonga.miuix.kmp", name = "miuix-icons-symbol-android", version.ref = "miuix" }
 
 # ---- 0.9.5-beta02 新增（2026-11-21 分支 feature/miuix-0.9.5b-glass）----
 # miuix-glass：玻璃组件集。pom 实读传递依赖 = miuix-blur + miuix-material + miuix-ui
@@ -100,10 +115,8 @@ miuix-icons-android = { group = "top.yukonga.miuix.kmp", name = "miuix-icons-and
 #   ⚠️ miuix-blur 的 AndroidManifest 声明 minSdkVersion=33，本工程 minSdk=26
 #   ⇒ 必须在 app/AndroidManifest.xml 加 tools:overrideLibrary（已加，见该文件注释）。
 miuix-glass-android = { group = "top.yukonga.miuix.kmp", name = "miuix-glass-android", version.ref = "miuix" }
-# 玻璃风格图标集（`MiuixIcons.Glass.*`）：官方 example 的玻璃返回箭头用的就是
-# `MiuixIcons.Glass.ChevronBackward`，它在官方仓库里是独立模块 miuix-glass-icons
-# （0.9.5-beta02 已发布，Maven 实查确认）。
-miuix-glass-icons-android = { group = "top.yukonga.miuix.kmp", name = "miuix-glass-icons-android", version.ref = "miuix" }
+# 【2026-12-18】原 miuix-glass-icons-android（`MiuixIcons.Glass.*`）在 rc06 已 404（rc03 删除）→ 移除；
+#   玻璃返回箭头改用 `MiuixIcons.Symbol.ChevronBackward`（miuix-icons-symbol）。
 # miuix-nav：真二级页导航（rememberNavBackStack / NavDisplay / NavTransitions）。
 #   独立模块，不依赖 miuix-ui（官方 skill source-verification.md 口径）。
 miuix-nav-android = { group = "top.yukonga.miuix.kmp", name = "miuix-nav-android", version.ref = "miuix" }

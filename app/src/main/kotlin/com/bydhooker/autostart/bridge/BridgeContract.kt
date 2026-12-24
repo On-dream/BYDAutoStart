@@ -61,6 +61,18 @@ object BridgeContract {
     /** 选中卡的显示名（仅 UI）。 */
     const val KEY_NFC_SELECTED_NAME = "nfc.selectedName"
 
+    // ---- 电源键三击自动上电（`docs/125`；6.3.0 新增）----
+    //
+    // 三击本身的「是否解锁」仍走 Settings.Global / 文件（`bydhk_triple_on`），不进 remote prefs；
+    // 这里只放「解锁后是否继续上电 + 上电模式」，与 APP 方案的 `enabled` / `mode`
+    // **完全独立**（旧版三击直接复用 APP 配置，6.3.0 起剥离）。
+
+    /** 三击解锁后是否自动上电。默认 true（与旧版继承 APP 默认值等价）。 */
+    const val KEY_TRIPLE_AUTO_POWER = "tripleAutoPower"
+
+    /** 三击自动上电模式："M1"（开门上电）/ "M2"（解锁上电）。默认 "M1"。 */
+    const val KEY_TRIPLE_POWER_MODE = "triplePowerMode"
+
     // ---- BLE 接近解锁（docs/46；2026-11-25 新增）----
     //
     // 方向与 NFC 一致：**模块 App 写、被注入进程（com.xiaomi.bluetooth）读**。
@@ -135,9 +147,7 @@ object BridgeContract {
     const val DEF_BLE_AUTO_LOCK = false
 
     /**
-     * 落锁下电（4.3.0；4.8.0 起 UI 文案从「落锁时关闭空调」改为「落锁下电」；
-     * **5.1.20 起 UI 标题改为「落锁下电关窗」**——下电指令发出 1 s 后接一条 [CMD_CLOSE_WINDOW]，
-     * 小字文案「通过关闭空调指令实现下电」不动）。
+     * 落锁下电（4.3.0；4.8.0 起 UI 文案从「落锁时关闭空调」改为「落锁下电」）。
      *
      * 实际下发的是 `CLOSEAIR`，但**实车确认它会让整车下电**：2026-12-01 18:45 与 19:57
      * 两次实测，落锁后车况 `powerGear=1`、仪表断电。所以面向用户一律说"下电"，
@@ -204,6 +214,67 @@ object BridgeContract {
      */
     const val KEY_BLE_CAR_BT_MAC = "bleCarBtMac"
 
+    // ---- BLE 本地直连（6.0.0，`docs/109`；6.1.2 起不再有独立开关）----
+    //
+    // 【为什么要进 CFG_KEYS 与 ble_cfg.txt】蓝牙进程的 prefs 是"只读镜像 + 增量 diff"，
+    // 实测会连续十几小时收不到变更（见 [KEY_BLE_CFG_REV] 注释）。而这份材料/标定
+    // 恰恰是"设置页写入、蓝牙进程读取"——只写 prefs 的话，车库里改完永远不生效。
+    // 所以这几个键必须同时出现在：① CFG_KEYS ② `buildBleConfigText` ③ ConfigStore。
+    //
+    // ⚠ 6.1.2（用户口径）：**`bleDirect` 开关已删除**。本地直连不再是"可选接管"，
+    // 它就是 BLE 方案本身的实现 —— 探针卡片不该有能力关掉模块的基础功能。
+    // 现在的接管条件只有两个：`bleEnabled`（总开关）+ 材料齐（pwd / dk）。
+    // 存量 prefs 里的 `bleDirect` 会被当成未知键忽略，不需要迁移。
+
+
+    // ---- 靠近解锁：预热建连 + 连接态判据（`docs/110`，2026-12-13）----
+    //
+    // 三个新键，**必须同时出现在 `XposedServiceGate.buildBleConfigText` 里** ——
+    // 蓝牙进程真正读的是文件主通道（prefs 镜像会僵死十几小时）。
+
+    // 6.3.10（docs/135）：建连确认离开的触发阈值 A 去掉配置键与设置页滑块，
+    // 固定 = 落锁阈值 + 10 dB（`BleConfig.leaveAFor` 直接由 `exitFor(enter)` 推导）。
+
+    /**
+     * 断连冷却（秒）：主动断开后这段时间内**不再重建连接**。
+     *
+     * 【为什么是必需的配套而不是可选项】`docs/110` §10.1：取消预热信号阈值后，
+     * "只要扫到就建连"，而实测手机扫描从不关闭（`enable=0` 出现 0 次），
+     * 于是"连接窗口到 → 断开 → 立刻又扫到 → 重建"会变成死循环。
+     * 冷却只作用在"主动断开之后"，不影响靠近时的响应速度。
+     *
+     * 6.3.1（`docs/126`）：去掉设置页滑块，**固定 60 s**（执行层直接读本常量）。
+     */
+    const val DEF_BLE_WARM_COOLDOWN_SEC = 60
+
+    /**
+     * 开门检测窗口（秒）：解锁成功到下发上电的最长等待（`docs/110` §4.4）。
+     * 窗口内每秒**读缓存**门位（不主动 GATT read），门开即单发上电。
+     */
+    const val KEY_BLE_DOOR_WINDOW = "bleDoorWindow"
+    const val DEF_BLE_DOOR_WINDOW_SEC = 60
+
+    /** 车钥匙 dk（32 位 hex，大写）。空 = 没有材料，直连不接管。 */
+    const val KEY_BLE_DIRECT_DK = "bleDirectDk"
+
+    /** 首选 keyNo（探针 P3 会实测出真值）。 */
+    const val KEY_BLE_DIRECT_KEYNO = "bleDirectKeyNo"
+
+    /** 备选 keyNo；与首选相同（或缺失）表示只有一个候选。 */
+    const val KEY_BLE_DIRECT_KEYNO_ALT = "bleDirectKeyNoAlt"
+
+    /** 字节语义档案（[com.bydhooker.autostart.ble.BleCalibration.toText] 的文本）。 */
+    const val KEY_BLE_DIRECT_CALIB = "bleDirectCalib"
+
+    /**
+     * 完整钥匙材料（[com.bydhooker.autostart.ble.KeyMaterial.toText] 的文本）。
+     *
+     * 【为什么不复用 [KEY_BLE_DIRECT_DK]】实车证明这个端点经常**没有 dk**：
+     * legacy 族靠 `blueToothPassword` + 协议族号，DK 族才要 dk。一个键存一份
+     * 结构化材料，比"dk / pwd / proto / state / mac 各开一个键"少四次三处同步。
+     */
+    const val KEY_BLE_DIRECT_MATERIAL = "bleDirectMaterial"
+
     // ---- 凭据键（裁定 G：设置页 AuthFlow 前移后经桥传入；宿主收到后 Keystore 加密落私有）----
     const val KEY_CRED_WATCH_IMEI = "cred.watchImei"
     const val KEY_CRED_SIGN_TOKEN = "cred.signToken"
@@ -234,12 +305,19 @@ object BridgeContract {
         // NFC（`docs/30` §3.1）：架构 C 下只剩「选项 + 选中卡」，事件键已删
         KEY_NFC_ENABLED, KEY_NFC_MODE, KEY_NFC_SELECTED_AID, KEY_NFC_SELECTED_CID,
         KEY_NFC_SELECTED_NAME,
+        // 三击自动上电（`docs/125`）：独立于 APP 方案的 `enabled` / `mode`
+        KEY_TRIPLE_AUTO_POWER, KEY_TRIPLE_POWER_MODE,
         // BLE（`docs/46` §7）
         KEY_BLE_ENABLED, KEY_BLE_AUTO_POWER, KEY_BLE_POWER_MODE,
         KEY_BLE_BOOST, KEY_BLE_CFG_REV, KEY_BLE_UNLOCK_POWER_CHECK,
         KEY_BLE_POCKET, KEY_BLE_NIGHT, KEY_BLE_SCREEN_THRESHOLD, KEY_BLE_POCKET_THRESHOLD,
         KEY_BLE_LOCK_CUSTOM, KEY_BLE_LOCK_THRESHOLD,
         KEY_BLE_MAC, KEY_BLE_NAME, KEY_BLE_CAR_BT_MAC,
+        // 本地直连（`docs/109`）：材料/标定/槽位号。开关已删（6.1.2），随 `bleEnabled` 生效。
+        KEY_BLE_DIRECT_DK, KEY_BLE_DIRECT_KEYNO,
+        KEY_BLE_DIRECT_KEYNO_ALT, KEY_BLE_DIRECT_CALIB, KEY_BLE_DIRECT_MATERIAL,
+        // 靠近解锁：预热建连 + 连接态判据（`docs/110`）
+        KEY_BLE_DOOR_WINDOW,
     )
 
     /**
@@ -714,9 +792,32 @@ object BridgeContract {
      *  "跌破 exit"（4.7.2 起单帧即算）⇒ 复位 ⇒ 下一帧再命中的误解锁。兜底只剩 `BLE_MIN_INTERVAL_MS`
      *  与 4.6.0 起的车速校验。**改这个值等于直接改误解锁概率，别随手动。** */
     const val BLE_EXIT_DELTA_DB = 10
+    /** 离开触发阈值 A（广播口径）= 落锁阈值 + 10 dB（6.3.10 固定，不再有滑块/配置键）。 */
+    const val BLE_LEAVE_A_OFFSET_DB = 10
     // 4.8.0：随「双帧」一起删除 `BLE_WINDOW_MS` / `BLE_MIN_HITS`（单帧不需要窗口累计）。
     /** 两次触发最小间隔：挡"刚解完走到后备箱又解一次"。 */
     const val BLE_MIN_INTERVAL_MS = 30000L
+
+    /**
+     * 解锁后的**安静期**（6.1.27）：命中后 30 s 内，广播 RSSI 跌破 exit 不作为离开证据
+     * （不退 IDLE、不触发落锁），断帧 30 s 仍照常复位。防"刚解锁掏兜/转身一帧 -91"误锁。
+     */
+    const val BLE_UNLOCK_QUIET_MS = 30_000L
+
+    /**
+     * 云端落锁后的**离开确认建连抑制窗口**（6.3.5，docs/130）。
+     *
+     * 云端兜底落锁受理 / 复核确认已锁后，这段时间内 `BleFlow.onLeaving` 直接跳过
+     * 本地 LEAVE_CHECK 建连（避免车已锁、人继续走远时还白连一条链去握手）。
+     * 窗口从「受理」或「复核成功」最后一次正向事件起算；复核失败或重新解锁立即解除。
+     */
+    const val BLE_CLOUD_LOCK_SUPPRESS_MS = 60_000L
+
+    /**
+     * 单次"不唤醒基线"（6.1.27）的等待上限：轮询云端车况帧，读到有效帧（time>0 且
+     * 门/锁/电/速非空）即停；超时按未知。用户口径"阻塞几秒不是问题"。
+     */
+    const val BLE_BASELINE_FETCH_TIMEOUT_MS = 5_000L
 
     /**
      * 「落锁下电」打开时，车机蓝牙仍连接 ⇒ 先观察多久再拍板（`docs/79 §3.3`）。
@@ -751,18 +852,68 @@ object BridgeContract {
      *
      * 与状态机的 `GAP_RESET_MS`（30 s）**故意不同**：状态机误复位会误解锁（必须保守），
      * 落锁误触发只是多锁一次（还能再解）。
+     *
+     * 【2026-12-13 回调到 20 s（`docs/110` §5.2）】这一条现在统计的是"**任何**信号"
+     * （广播帧 + 连接态 RSSI，见 `BleHitDetector.onSignal`）。连接态 500 ms 一喂，
+     * 所以链路活着时它根本不会到点；真正到点只有两种情形：人走远断开，或车机停播后断开。
+     * 那时剩下的唯一信号是广播，而息屏 low-power 扫描下广播间隔可能被拉到 2~5 s ——
+     * 20 s 只有 4~10 次机会，**不要再往下调**。
      */
-    const val BLE_LOCK_GAP_MS = 18_000L
+    const val BLE_LOCK_GAP_MS = 20_000L
+
+    // ---- 预热建连 / 连接态判据（`docs/110`，2026-12-13）----
+
+    /**
+     * 预热态（WARMING）与离开确认态（LEAVE_CHECK）共用的**连接窗口**：
+     * 建连后这么久还没达到目的就主动断开、进入冷却（`docs/110` §2 / §8）。
+     */
+    const val BLE_WARM_WINDOW_MS = 60_000L
+
+    /**
+     * 6.3.7：预热握手失败后的 **LINK_ONLY 保持连接时长**（用户拍板 1 分钟）。
+     *
+     * 解锁统一走云端后，预热握手只服务于状态帧（门位/电源）；握手失败不必重试/断链/冷却，
+     * 保持 GATT 仅取连接态 RSSI 用于接近判定。到点断链，并进入「预热抑制」直到广播
+     * rssi ≥ enter 或 [BLE_WARM_SUPPRESS_FRAME_GAP_MS] 无帧。
+     * 期间若云端解锁受理进入 M1 门窗口 / M2 上电复核，截止顺延到窗口/复核结束。
+     */
+    const val BLE_WARM_LINK_ONLY_MS = 60_000L
+
+    /**
+     * 6.3.7：LINK_ONLY 超时断链后解除「预热抑制」的断帧条件（用户拍板 20 s）：
+     * 连续这么久收不到广播帧 ⇒ 视为车/人已远离，下一帧恢复认车即预热。
+     */
+    const val BLE_WARM_SUPPRESS_FRAME_GAP_MS = 20_000L
+
+    /** 连接态判离开的趋势帧数（`docs/110` §5.1）。低于 B 不够，还要看"在走远"。 */
+    const val BLE_LEAVE_FRAMES = 3
+
+    /**
+     * 连接态 RSSI 环形缓冲容量（6.1.22）：500 ms 一帧 × 10 帧 ≈ **5 s**。
+     * 趋势判据要从缓冲里抽一组「3 帧、首末跨度 ≥2 s」—— 原来只留 [BLE_LEAVE_FRAMES] 条
+     * （3 帧 ≈ 1 s），跨度 ≥2 s 在结构上永远凑不出来（12-16 07:47 实测离开确认窗口整整
+     * 60 s 一次判定都没成立）。缓冲与趋势帧数因此解耦。
+     */
+    const val BLE_LEAVE_RING_SIZE = 10
+
+    /** 趋势首末帧必须跨过的**最小跨度**：防止同一连接事件连读几次凑满。 */
+    const val BLE_LEAVE_MIN_SPAN_MS = 2_000L
+
+    /**
+     * 判"在走远"的逐帧回弹容差（dB）。3 帧满足 `r1 > r2 > r3`，允许单帧 1 dB 回弹抗噪声。
+     * 【为什么必须要趋势】低于阈值只说明"现在信号弱"，人坐在车里关门、身体遮挡也能掉到 B 以下，
+     * 但那种情形信号是**稳定**的；真走开时 RSSI 是单调下降的。
+     */
+    const val BLE_LEAVE_TREND_TOLERANCE_DB = 1
 
     /** 落锁后多久再发下电指令（4.3.1）。两条云端指令挨着发容易撞冲突/限频，隔开 1.5 s。 */
     const val BLE_LOCK_POWER_OFF_DELAY_MS = 1_500L
 
     /**
-     * 下电指令发出后多久接关窗指令（5.1.20，2026-12-14 用户口径「下电指令发出 1 s 后
-     * 接一个关窗指令」）。间隔从**下电指令发出时刻**算（同 [BLE_LOCK_POWER_OFF_DELAY_MS]
-     * 扣发送耗时的口径），不是从回包算。
+     * 落锁链里**下电指令发出后到关窗**的间隔（6.1.12，用户口径"下电指令发出 1s 后接关窗"）。
+     * 云端 CLOSEWINDOW 要求车辆已熄火（qinl 3.15.113 的 283 实证），1s 让下电先落地。
      */
-    const val BLE_POWER_OFF_CLOSE_WINDOW_DELAY_MS = 1_000L
+    const val BLE_WINDOW_CLOSE_DELAY_MS = 1_000L
 
     // ---- 落锁后的车况复核（4.3.3 起步，4.8.1 拆成两个预算）----
     //
@@ -829,23 +980,13 @@ object BridgeContract {
      * 能发的只有这一条；车控 App 的**回执文案**也只写「已确认空调」——引用原文时别改写。
      */
     const val CMD_CLOSE_AIR = "CLOSEAIR"
+    const val CMD_ENGINE_START = "RUNENGINENODRIVE"
 
     /**
-     * 关车窗（5.1.20，2026-12-14 用户要求）——「落锁下电关窗」开关打开时，
-     * 下电（[CMD_CLOSE_AIR]）指令发出 [BLE_POWER_OFF_CLOSE_WINDOW_DELAY_MS] 后接这一条。
-     *
-     * 命令字证据（车控 App qinl 源码 `WatchCloud.CMD_TYPE`）：
-     * · `windows → CLOSEWINDOW`（关窗）；`air_vent → DOWNWINDOW`（降窗，是另一回事）。
-     * · 中文反馈 `ActionFeedback`：`"windows" → "关车窗"`，`BleLinkage` BLE 直连侧同名
-     *   `RISE_AUTO_WINDOW`（rise = 升窗 = 关窗）。
-     *
-     * ⚠️ 官方 proto（`RemoteControl.proto`）写「0x11: 远程关窗(此功能采用591功能号实现)」——
-     * 那是云控通道的 functionNum，本工程 watch 通道**没有** functionNum 字段，
-     * 不要把 591 抄进报文（同 [CMD_LOCK] 的 1002 教训）。
-     *
-     * 【为什么隔 1 s】云端关窗有前置「车辆已熄火」（官方 App 联动步骤：先熄火成功才继续关窗，
-     * 否则「关窗已中止」）。下电与关窗挨着发容易撞冲突/限频，且下电生效是秒级动作，隔 1 s 再发。
+     * 云端**关窗**（6.1.12）：qinl `WatchCloud.CMD_TYPE` 的 `"windows" to "CLOSEWINDOW"`。
+     * 参数用全 0 AC 表（qinl 里 CLOSEWINDOW 走 ZERO_PARAMS 分支）。
+     * ⚠ qinl 3.15.113 实测：车未熄火时返回 code=283「请在车辆熄火状态下使用」——
+     * 我们固定在**下电指令发出 1 s 后**才发它，正好满足前置。
      */
     const val CMD_CLOSE_WINDOW = "CLOSEWINDOW"
-    const val CMD_ENGINE_START = "RUNENGINENODRIVE"
 }

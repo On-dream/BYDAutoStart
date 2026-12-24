@@ -37,6 +37,20 @@ public final class ExecConfig {
     /** 车况轮询间隔（ms）。 */
     public volatile int pollIntervalMs = 1000;
 
+    /**
+     * 三击解锁后是否自动上电（`docs/125`，6.3.0 独立于 APP 的 [enabled]）。
+     *
+     * 旧版 config.txt 没有这两个键时，reload() 末尾按 APP 的 enabled/mode 兜底，
+     * 保证升级瞬间（模块 App 尚未重发新配置前）三击行为与旧版一致。
+     */
+    public volatile boolean tripleAutoPower = true;
+
+    /** 三击自动上电模式："M1" 开门上电 / "M2" 解锁上电（独立于 APP 的 [mode]）。 */
+    public volatile String triplePowerMode = "M1";
+
+    private boolean tripleAutoPowerSeen = false;
+    private boolean triplePowerModeSeen = false;
+
     private volatile long loadedMtime = -1L;
 
     private final File dir;
@@ -72,6 +86,8 @@ public final class ExecConfig {
             ExecLog.warn("CFG_MISS", "config.txt 不存在，用默认值 enabled=true|mode=M1");
             return false;
         }
+        tripleAutoPowerSeen = false;
+        triplePowerModeSeen = false;
         BufferedReader r = null;
         try {
             r = new BufferedReader(new InputStreamReader(
@@ -90,8 +106,16 @@ public final class ExecConfig {
                 String v = line.substring(eq + 1).trim();
                 apply(k, v);
             }
+            // 旧 config.txt 无三击独立键 ⇒ 兜底继承 APP 配置（等价旧行为「三击跟随 APP」）
+            if (!tripleAutoPowerSeen) {
+                tripleAutoPower = enabled;
+            }
+            if (!triplePowerModeSeen) {
+                triplePowerMode = mode;
+            }
             ExecLog.info("CFG_LOAD", "enabled=" + enabled + "|mode=" + mode
-                    + "|window=" + windowSeconds + "|poll=" + pollIntervalMs);
+                    + "|window=" + windowSeconds + "|poll=" + pollIntervalMs
+                    + "|tripleAutoPower=" + tripleAutoPower + "|triplePowerMode=" + triplePowerMode);
             return true;
         } catch (Throwable t) {
             ExecLog.error("CFG_ERR", t.getClass().getSimpleName() + "|" + t.getMessage());
@@ -119,6 +143,12 @@ public final class ExecConfig {
             } else if ("pollIntervalMs".equals(k)) {
                 int n = Integer.parseInt(v);
                 pollIntervalMs = Math.max(500, Math.min(5000, n));
+            } else if ("tripleAutoPower".equals(k)) {
+                tripleAutoPower = "true".equalsIgnoreCase(v) || "1".equals(v);
+                tripleAutoPowerSeen = true;
+            } else if ("triplePowerMode".equals(k)) {
+                triplePowerMode = v.isEmpty() ? "M1" : v;
+                triplePowerModeSeen = true;
             }
         } catch (Throwable ignored) {
             // 单个键解析失败不影响其余键（配置文件是人工可编辑的，必须容错）

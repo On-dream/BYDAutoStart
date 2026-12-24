@@ -122,5 +122,16 @@
             android:authorities="com.bydhooker.autostart.wake"
             android:exported="true"
             android:enabled="true" />
+
+        <!--
+          原厂造帧库（legacy）的重载探测器宿主，**必须独立进程**。
+
+          为什么要单独一个进程：实测 `createCtrlCmdFrameWithUserInfo(byte[],int,String)`
+          在库里实现错误（把 int 当 jstring 传 GetStringUTFChars），CheckJNI 直接 abort，
+          进程当场死。在主进程试 = 用户看到闪退 + 会话全丢；在这里试 = 只死一个空进程，
+          主进程从结果文件里的"有 start 无 done"读出结论。
+
+          `exported=false`：只允许本 App 启动；`stopWithTask` 默认即可。
+        -->
     </application>
 </manifest>

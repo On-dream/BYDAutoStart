@@ -138,7 +138,7 @@ private fun bleMasterSummary(): String = when {
     !SettingsState.credPresent -> "尚未授权：请先在首页完成扫码授权"
     // Hook 就绪判断必须排在"选车"之前：没注入蓝牙时，先选车也收不到任何广播
     !SettingsState.bleHookReady -> "蓝牙服务未就绪：请在 LSPosed 里给本模块勾选「蓝牙」作用域并重启"
-    SettingsState.bleMac.isEmpty() -> "服务已就绪，还没选择车机蓝牙（见下方「选择车辆BLE」）"
+    SettingsState.bleMac.isEmpty() -> "服务已就绪，还没选择车辆 BLE（见下方「选择车辆BLE」）"
     else -> "靠近车辆自动解锁"
 }
 
@@ -234,8 +234,8 @@ private fun BlePickCard() {
             // 缩成短句后与右侧数值拉开自然间距（与设置页 slider 同一观感）。
             summary = "数值越负越容易触发",
             valueText = "${SettingsState.bleScreenThreshold} dBm",
-            // 2026-11-30 用户拍板：上界由 -40 收到 -60；2026-12-10 再放到 **-50**
-            // （贴车实测 -44~-52，放到 -50 可以把要求收紧到「必须贴到车边才解」）。
+            // 2026-11-30：上界由 -40 收到 -60；2026-12-24（6.3.13）用户拍板放宽到 **-50**，
+            // 让贴车近距场景（实测贴车 -44~-52）也能设到合适门槛。
             valueRange = -90f..-50f,
             // Compose 的 steps = 中间刻度数（不含两端）。-90..-50 跨 40、步长 1 ⇒ 40 段 ⇒ 39
             steps = 39,
@@ -287,8 +287,7 @@ private fun BleCarBtDropdown() {
         // 选中时右侧已经显示「名称 · MAC」，这里不再重复；未选/找不到时才给一句说明。
         summary = when {
             !hasPerm -> "缺少蓝牙权限，请先在本页授权"
-            SettingsState.bleCarBtMac.isEmpty() ->
-                "点此选择（可选；选了才启用「车机仍连接」判据）"
+            SettingsState.bleCarBtMac.isEmpty() -> "请选择车机媒体蓝牙"
             picked == null -> "所选设备已不在已配对列表（可能已解绑或换了车）"
             else -> null
         },
@@ -451,14 +450,13 @@ private fun BleLockCard() {
             checked = SettingsState.bleAutoLock,
             onCheckedChange = { XposedServiceGate.writeBleAutoLock(it) },
             title = "离车自动落锁",
-            summary = "离开车辆后自动上锁（只锁BLE解锁过的车）",
+            summary = "离开车辆后自动上锁",
             enabled = on,
         )
         CardDivider()
-        // 「落锁下电关窗」（5.1.20 标题由「落锁下电」改）：下发的是 `CLOSEAIR`，但**实车确认它确实会让车下电**
+        // 「落锁下电关窗」：下发的是 `CLOSEAIR` + 1s 后 `CLOSEWINDOW`，但**实车确认下电确实成立**
         // （2026-12-01 用户两次实测：18:45 与 19:57 落锁后车况均为 powerGear=1，且仪表断电）。
-        // 下电指令发出 1 s 后再接一条 `CLOSEWINDOW`（关车窗，2026-12-14 用户要求）。
-        // 小字不动（「通过关闭空调指令实现下电」），标题上的"关窗"已说明新增动作。
+        // 6.1.12 用户口径：开关改名「落锁下电关窗」，小字（实现路径说明）不动。
         SwitchPreference(
             checked = SettingsState.bleAutoLockPowerOff,
             onCheckedChange = { XposedServiceGate.writeBleAutoLockPowerOff(it) },
@@ -490,6 +488,12 @@ private fun BleLockCard() {
             enabled = lockOn && SettingsState.bleLockCustom,
             hapticEffect = SliderDefaults.SliderHapticEffect.Step,
         )
+        CardDivider()
+        // 6.3.10（docs/135）：原「离开触发阈值（广播口径）」滑块已去掉 ——
+        // 固定 = 落锁阈值 + 10 dB（`BleConfig.leaveAFor` 由 `exitFor(enter)` 推导，随落锁阈值/自定义联动）。
+        // 6.3.1（docs/126）：原「断连冷却」滑块已去掉（固定 60 s，执行层
+        // `LegacyNear.cooldownMs()` 直接读 `BridgeContract.DEF_BLE_WARM_COOLDOWN_SEC`），
+        // 卡内不再留该项与分隔线。
     }
 }
 
@@ -502,7 +506,7 @@ private fun BleAutoPowerCard() {
             checked = SettingsState.bleAutoPower,
             onCheckedChange = { XposedServiceGate.writeBleAutoPower(it) },
             title = "BLE解锁自动上电",
-            summary = "解锁成功后按下面选择继续上电；关闭则只解锁",
+            // 6.1.6：上电只走云端 RUNENGINENODRIVE（本地 0x02 车机不认，qinl 3.24.18）。
             enabled = SettingsState.bleEnabled,
         )
         CardDivider()
@@ -564,7 +568,6 @@ private fun BleScreenCard() {
             summary = "数值越负越容易触发",
             valueText = "${SettingsState.blePocketThreshold} dBm",
             valueRange = -90f..-50f,
-            // 与「解锁阈值」同口径：-90..-50 跨 40、步长 1 ⇒ 39 个中间刻度
             steps = 39,
             onValueChangeFinished = {
                 XposedServiceGate.writeBlePocketThreshold(SettingsState.blePocketThreshold)

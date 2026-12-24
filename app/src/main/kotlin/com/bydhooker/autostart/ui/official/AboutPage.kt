@@ -104,12 +104,11 @@ fun OfficialAboutPage(
     }
 
     // 官方 rememberBlurBackdrop 的等价物：先铺不透明底再录内容。
-    // 底色必须在 composable 作用域取（rememberLayerBackdrop 的 lambda 不是 composable）。
+    // 2026-12-18（miuix rc06）：`rememberLayerBackdrop` 删掉了 onDraw lambda
+    // （旧写法 `{ drawRect(surfaceColor); drawContent() }` 不再编译：drawContent 未定义）。
+    // 官方给的单遍等价入口就是 `backgroundColor`（捕获内容之前铺一层不透明底色）。
     val surfaceColor = MiuixTheme.colorScheme.surface
-    val backdrop = rememberLayerBackdrop {
-        drawRect(surfaceColor)
-        drawContent()
-    }
+    val backdrop = rememberLayerBackdrop(backgroundColor = surfaceColor)
 
     var logoHeightDp by remember { mutableStateOf(300.dp) }
     // 标题在 0.35~1.0 的进度区间里渐显（官方同值）。

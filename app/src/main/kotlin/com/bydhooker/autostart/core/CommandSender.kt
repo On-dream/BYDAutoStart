@@ -88,6 +88,18 @@ object CommandSender {
         sendCommand(cred, BridgeContract.CMD_UNLOCK, "{}", "解锁")
 
     /**
+     * 下发**解锁车门**但**不打受理后云端唤醒**（6.1.26，仅 BLE 云端兜底 M1 使用）。
+     *
+     * 【为什么】解锁受理后的 `remoteAwakeRequest`（见 [onAccepted]）是为了让后续**云端取帧**
+     * （门窗口 / 复核 / UnlockAwait）拿到命令后的新采样。BLE 云端兜底的 M1（开门上电）
+     * 已改为本地重连 + 本地状态帧判门位/电源，不再云端取帧 ⇒ 这一发唤醒纯属旧链路残留。
+     * 三击电源键、M2（发上电前等 `UnlockAwait`）与自动上电关闭（岛 UNLOCK_OK 判据靠
+     * `UnlockAwait`）都仍依赖云端新采样，继续走 [sendUnlock]（带唤醒）。
+     */
+    fun sendUnlockNoWake(cred: Credential): Boolean =
+        sendCommand(cred, BridgeContract.CMD_UNLOCK, "{}", "解锁", wake = false)
+
+    /**
      * 下发**上锁**（4.3.0，docs/50）。`commandType = LOCKDOOR`、`controlParamsMap = "{}"`，
      * 与 [sendUnlock] 只差命令字（同一条 watch 通道、同样 10 个字段）。
      *
@@ -114,23 +126,15 @@ object CommandSender {
         sendCommand(cred, BridgeContract.CMD_CLOSE_AIR, AC_PARAMS_MAP, "落锁下电")
 
     /**
-     * 下发**关车窗**（5.1.20，2026-12-14）——`commandType = CLOSEWINDOW`。
+     * 下发**关窗**（6.1.12）：`commandType = CLOSEWINDOW`（qinl `WatchCloud.CMD_TYPE`
+     * 的 `"windows"` 项），参数用全 0 AC 表（qinl 里 CLOSEWINDOW 走 ZERO_PARAMS 分支）。
      *
-     * 证据：车控 App qinl 源码 `WatchCloud.CMD_TYPE` `windows → CLOSEWINDOW`
-     * （`air_vent → DOWNWINDOW` 是降窗，别混）；中文反馈「关车窗」。
-     * 仅在「落锁下电关窗」开关打开时，由 [hook.ble.BleLocalExec] 在下电
-     * （[sendCloseAir]）指令发出 [BridgeContract.BLE_POWER_OFF_CLOSE_WINDOW_DELAY_MS] 后调用。
-     *
-     * `controlParamsMap` 用 `"{}"`（与 [sendLock]/[sendUnlock] 同构的无参命令）——
-     * qinl 对非空调类命令填 `ZERO_PARAMS`（17 字段全零，即本类的 [AC_PARAMS_MAP]），
-     * 但 E 路线实测无参命令 `{}` 同样受理（lock/OPENDOOR 样本），参数内容对这类命令
-     * 不是判据。若实车发现被拒，再换 `AC_PARAMS_MAP` 对齐 qinl。
-     *
-     * 云端关窗有「车辆已熄火」前置（官方 App 联动：先熄火成功才继续关窗），
-     * 所以本命令永远排在下电之后，不单独出现。
+     * 固定在**下电指令发出 1 s 后**由调用方安排 —— qinl 3.15.113 实测车未熄火时
+     * 返回 code=283「请在车辆熄火状态下使用远程开启功能」，下电先行正好满足前置。
+     * 同样只看受理、不重试。
      */
     fun sendCloseWindow(cred: Credential): Boolean =
-        sendCommand(cred, BridgeContract.CMD_CLOSE_WINDOW, "{}", "关车窗")
+        sendCommand(cred, BridgeContract.CMD_CLOSE_WINDOW, AC_PARAMS_MAP, "关窗")
 
     /**
      * 统一的下发骨架：构造内层报文 → `remoteControl` → **只看受理**（`code=="0"`）。
@@ -145,6 +149,7 @@ object CommandSender {
         commandType: String,
         paramsMap: String,
         label: String,
+        wake: Boolean = commandType == BridgeContract.CMD_UNLOCK,
     ): Boolean = try {
         val res = WatchRequest.remoteControl(
             commandInnerMap(cred, commandType, paramsMap), cred)
@@ -162,9 +167,10 @@ object CommandSender {
                 val code = res.body.optString("code", "")
                 if (code == "0") {
                     EventLog.info("SEND", "已下发${label}指令（$commandType）")
-                    // 只有「解锁」需要抢在换号前唤醒：后面要靠 door 值判开门上电，
+                    // 只有「解锁」且后续还要云端取帧时才抢在换号前唤醒：后面要靠 door 值判开门上电，
                     // 车端越早开始采样越好。上电/落锁此时车已醒，多打一发只会拖慢复核链。
-                    onAccepted(label, cred, wake = commandType == BridgeContract.CMD_UNLOCK)
+                    // 6.1.26：BLE 云端兜底 M1 车况走本地，由调用方显式传 wake=false（sendUnlockNoWake）。
+                    onAccepted(label, cred, wake = wake)
                     true
                 } else {
                     EventLog.error("SEND_FAIL",

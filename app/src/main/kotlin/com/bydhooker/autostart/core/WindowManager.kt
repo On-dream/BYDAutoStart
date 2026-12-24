@@ -44,6 +44,27 @@ object TriggerSource {
     }
 
     /**
+     * 三击解锁入口（`docs/125`，6.3.0）：只看三击自己的 `tripleAutoPower/triplePowerMode`，
+     * **不再检查 APP 方案的 `enabled/mode`**（两条链的选项已剥离）。
+     *
+     * M1：开统一窗口（来源「电源键三击」）等主驾门被拉开；M2 正常由 `InjectableExec`
+     * 的 1 s 延迟快路径处理，这里留兜底（与 APP/NFC 的 M2 同走 M2Runner）。
+     */
+    fun onTripleUnlockCommand(ts: Long) {
+        if (!ConfigStore.tripleAutoPower) {
+            EventLog.debug("GATE_SKIP", "未满足条件：三击自动上电开关关闭")
+            return
+        }
+        EventLog.info("UNLOCK", "检测到解锁（来源：电源键三击）")
+        val event = UnlockEvent("triple", ts)
+        if (ConfigStore.triplePowerMode.equals("M2", ignoreCase = true)) {
+            M2Runner.onUnlock(event)
+        } else {
+            WindowManager.onUnlock(event, BridgeContract.WAKE_CADENCE_PERIOD_MS)
+        }
+    }
+
+    /**
      * NFC 刷卡入口（`docs/30` §5.4；2026-11-11 22:5x）。
      *
      * 与 APP 解锁定共用同一套 M1 窗口（D10：同一 `T0`/`alreadySent`/状态机），

@@ -55,8 +55,8 @@ fun SettingsTab(topInset: Dp = 0.dp) {
         item { ParamsCard() }
         // 电源键三击（`docs/32`，2026-11-12 23:4x 用户要求「在设置页新增一个开关」）。
         // **单独一张卡**：它既不属于"窗口怎么跑"（参数卡），也不属于"应用信息"。
-        // 卡内只有一行开关 —— 上电方式不在这里选，直接跟随首页「APP解锁自动上电」的配置
-        // （2026-11-12 23:4x 用户明确要求「不再让用户额外选择」）。
+        // 卡内只有一行开关 —— 6.3.0（`docs/125`）起三击的上电开关与 M1/M2 已与 APP 方案剥离，
+        // 独立放在首页「三击电源键解锁自动上电」卡（仅本开关打开时可见）。
         item { TriplePowerKeyCard() }
         // 应用信息卡（**2026-11-10 新增**）：模仿 KernelSU 设置页的信息卡形态，
         // 展示应用版本 / 比亚迪 App 版本 / 车辆型号。放在参数卡之后。
@@ -234,7 +234,8 @@ private fun TriplePowerKeyCard() {
             onCheckedChange = { v -> XposedServiceGate.setTripleEnabled(v) },
             title = "三击电源键解锁",
             summary = if (SettingsState.tripleHookReady) {
-                "连按三次电源键解锁车门；解锁后按「APP解锁自动上电」的设置继续"
+                // 6.3.3（`docs/128`）：按用户指定文案（简短指向首页三击卡）
+                "连按三次电源键解锁车门，可在首页配置自动上电"
             } else {
                 "尚未接入系统框架：需在 LSPosed 里给本模块勾选「系统框架」并重启手机"
             },

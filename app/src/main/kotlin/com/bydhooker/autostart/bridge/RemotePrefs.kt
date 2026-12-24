@@ -127,6 +127,15 @@ object ConfigStore {
     @Volatile var nfcSelectedAid: String = ""
         private set
 
+    // ---- 三击电源键自动上电（`docs/125`；6.3.0）----
+    // 三击解锁后是否继续上电 + M1/M2，**独立于 APP 方案的 [enabled] / [mode]**。
+    // 默认 true / M1：与旧版（三击复用 APP 默认值）一致；存量迁移在
+    // `XposedServiceGate.loadInto()` 里按 APP 当时的 enabled/mode 一次性写入。
+    @Volatile var tripleAutoPower: Boolean = true
+        private set
+    @Volatile var triplePowerMode: String = "M1"
+        private set
+
     // ---- BLE 接近解锁（`docs/46` §7；2026-11-25）----
     //
     // 与 NFC 同理：每个执行进程各读一份 remote prefs 快照。**默认值以"不改变既有行为"为准**：
@@ -182,6 +191,34 @@ object ConfigStore {
      * 车机 BR/EDR 是另一个地址（`docs/74 §4` 实测 …1A:9A vs …EC:A3）。
      */
     @Volatile var bleCarBtMac: String = ""
+        private set
+
+    // ---- BLE 本地直连（6.0.0，`docs/109`）----
+    //
+    // 默认值一律“不改变既有行为”：开关关、材料空、标定空（= 保守模式）。
+    // 注意这几个键**必须**同时出现在 `XposedServiceGate.buildBleConfigText` 里，
+    // 否则文件主通道（蓝牙进程冷启动真正读的那份）里没有它们。
+    @Volatile var bleDirectDk: String = ""
+        private set
+    @Volatile var bleDirectKeyNo: Int = 0
+        private set
+
+    /** 备选 keyNo；-1 = 未设置（用 [bleDirectKeyNo]）。 */
+    @Volatile var bleDirectKeyNoAlt: Int = -1
+        private set
+    @Volatile var bleDirectCalib: String = ""
+        private set
+
+    /** 完整钥匙材料文本（[com.bydhooker.autostart.ble.KeyMaterial.toText]）。空 = 无材料。 */
+    @Volatile var bleDirectMaterial: String = ""
+        private set
+
+    // ---- 靠近解锁：预热建连 + 连接态判据（`docs/110`，2026-12-13）----
+
+    // 6.3.1（`docs/126`）：断连冷却去滑块、固定 60 s —— 删除 `bleWarmCooldownSec` 镜像字段。
+
+    /** 开门检测窗口（秒）：解锁后到下发上电的最长等待。默认 60。 */
+    @Volatile var bleDoorWindowSec: Int = BridgeContract.DEF_BLE_DOOR_WINDOW_SEC
         private set
 
     @Volatile var windowSeconds: Int = BridgeContract.DEF_WINDOW_SECONDS
@@ -257,6 +294,11 @@ object ConfigStore {
         (all[BridgeContract.KEY_NFC_ENABLED] as? Boolean)?.let { nfcEnabled = it }
         (all[BridgeContract.KEY_NFC_MODE] as? String)?.let { if (it.isNotEmpty()) nfcMode = it }
         (all[BridgeContract.KEY_NFC_SELECTED_AID] as? String)?.let { nfcSelectedAid = it }
+        // 三击自动上电（`docs/125`）
+        (all[BridgeContract.KEY_TRIPLE_AUTO_POWER] as? Boolean)?.let { tripleAutoPower = it }
+        (all[BridgeContract.KEY_TRIPLE_POWER_MODE] as? String)?.let {
+            if (it.isNotEmpty()) triplePowerMode = it
+        }
         // BLE（`docs/46`）
         (all[BridgeContract.KEY_BLE_ENABLED] as? Boolean)?.let { bleEnabled = it }
         (all[BridgeContract.KEY_BLE_AUTO_POWER] as? Boolean)?.let { bleAutoPower = it }
@@ -274,6 +316,14 @@ object ConfigStore {
         (all[BridgeContract.KEY_BLE_MAC] as? String)?.let { bleMac = it }
         (all[BridgeContract.KEY_BLE_NAME] as? String)?.let { bleName = it }
         (all[BridgeContract.KEY_BLE_CAR_BT_MAC] as? String)?.let { bleCarBtMac = it }
+        // BLE 本地直连（`docs/109`）
+        (all[BridgeContract.KEY_BLE_DIRECT_DK] as? String)?.let { bleDirectDk = it }
+        (all[BridgeContract.KEY_BLE_DIRECT_KEYNO] as? Number)?.let { bleDirectKeyNo = it.toInt() }
+        (all[BridgeContract.KEY_BLE_DIRECT_KEYNO_ALT] as? Number)?.let { bleDirectKeyNoAlt = it.toInt() }
+        (all[BridgeContract.KEY_BLE_DIRECT_CALIB] as? String)?.let { bleDirectCalib = it }
+        (all[BridgeContract.KEY_BLE_DIRECT_MATERIAL] as? String)?.let { bleDirectMaterial = it }
+        // 靠近解锁：预热建连 + 连接态判据（`docs/110`）
+        (all[BridgeContract.KEY_BLE_DOOR_WINDOW] as? Number)?.let { bleDoorWindowSec = it.toInt() }
     }
 
     fun onRemoteChanged(key: String) {
@@ -299,6 +349,10 @@ object ConfigStore {
             BridgeContract.KEY_NFC_ENABLED -> nfcEnabled = asBool(raw) ?: nfcEnabled
             BridgeContract.KEY_NFC_MODE -> nfcMode = asString(raw) ?: "M1"
             BridgeContract.KEY_NFC_SELECTED_AID -> nfcSelectedAid = asString(raw) ?: ""
+            // 三击自动上电（`docs/125`）
+            BridgeContract.KEY_TRIPLE_AUTO_POWER ->
+                tripleAutoPower = asBool(raw) ?: tripleAutoPower
+            BridgeContract.KEY_TRIPLE_POWER_MODE -> triplePowerMode = asString(raw) ?: "M1"
             // BLE（`docs/46` §7）
             BridgeContract.KEY_BLE_ENABLED -> bleEnabled = asBool(raw) ?: bleEnabled
             BridgeContract.KEY_BLE_AUTO_POWER -> bleAutoPower = asBool(raw) ?: bleAutoPower
@@ -321,6 +375,15 @@ object ConfigStore {
             BridgeContract.KEY_BLE_MAC -> bleMac = asString(raw) ?: ""
             BridgeContract.KEY_BLE_NAME -> bleName = asString(raw) ?: ""
             BridgeContract.KEY_BLE_CAR_BT_MAC -> bleCarBtMac = asString(raw) ?: ""
+            // BLE 本地直连（`docs/109`）
+            BridgeContract.KEY_BLE_DIRECT_DK -> bleDirectDk = asString(raw) ?: ""
+            BridgeContract.KEY_BLE_DIRECT_KEYNO -> bleDirectKeyNo = asInt(raw) ?: 0
+            BridgeContract.KEY_BLE_DIRECT_KEYNO_ALT -> bleDirectKeyNoAlt = asInt(raw) ?: -1
+            BridgeContract.KEY_BLE_DIRECT_CALIB -> bleDirectCalib = asString(raw) ?: ""
+            BridgeContract.KEY_BLE_DIRECT_MATERIAL -> bleDirectMaterial = asString(raw) ?: ""
+            // 靠近解锁：预热建连 + 连接态判据（`docs/110`）
+            BridgeContract.KEY_BLE_DOOR_WINDOW ->
+                bleDoorWindowSec = asInt(raw) ?: BridgeContract.DEF_BLE_DOOR_WINDOW_SEC
             else -> return
         }
         // 配置键（非凭据）无敏感值，落值便于真机核对类型/取值

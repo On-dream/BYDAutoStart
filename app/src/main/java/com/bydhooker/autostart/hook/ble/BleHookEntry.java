@@ -45,7 +45,8 @@ public final class BleHookEntry {
         // 可靠 Context 来自：① `MiuiScanManagerV2.mContext`（isMiCarScan/isAllowScan 的 this）
         // ② 屏幕广播的入参 —— 两者都是**本包真实 Context**，见 BleScanPolicyHook / BleEnv.attach。
         try {
-            EventLog.INSTANCE.init(filesDir);
+            // 6.1.29：BLE 链路日志放宽到 512 KB（帧/握手明细多，排查需要更长留存）
+            EventLog.INSTANCE.init(filesDir, 512);
         } catch (Throwable ignored) {
         }
         BleEnv.log("BLE_INIT", "装配开始|apk=" + moduleApkPath + "|dir=" + filesDir

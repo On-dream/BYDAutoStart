@@ -7,6 +7,7 @@ import android.bluetooth.BluetoothProfile;
 import android.content.Context;
 
 import com.bydhooker.autostart.bridge.ConfigStore;
+import com.bydhooker.autostart.core.EventLog;
 
 import java.util.List;
 import java.util.Set;
@@ -28,32 +29,17 @@ import java.util.Set;
  * 项目铁律：跨进程只用 Provider、禁广播（Greezer 冻结会丢）。且本类每帧最多被调用一次
  * （扫描帧间隔中位 6 s），一次 binder 往返（~ms 级）完全可接受，比维护状态缓存更不会出错。
  *
- * 【2026-12-14 勘误：判据实现换过一版】最初实现用
- * `BluetoothManager.getConnectedDevices(profile)` 聚合 8 个 profile（HEADSET/A2DP/…/GATT）——
- * **这是错的 API**：AOSP `BluetoothManager.getDevicesMatchingConnectionStates` 对
- * 非 `GATT`/`GATT_SERVER` 的 profile 一律 `IllegalArgumentException("Profile not supported")`
- * （官方文档参数就写着 "GATT or GATT_SERVER"；android-31 到 Android 16 main 同一行为）。
- * 即 8 个 profile 里 7 个全被 `catch (Throwable)` 静默吞掉、只剩 GATT 真执行，而车机
- * （元Pro）走的是 **HFP**（docs/79 §1 实测，A2DP 都连不上）⇒ 恒 DISCONNECTED，抑制从未生效。
- * 现改为 `BluetoothDevice.isConnected()`：按车机 MAC 判 **ACL 链路**（任何 profile 连着即 true），
- * 正对本判据语义「车机有链路 ⇒ 通电」。
- * 【2026-12-24 再对齐 feature/ble-direct-v6 6.3.9（docs/134）】判定顺序定稿为：
- *   ① 首选**反射无参** `BluetoothDevice.isConnected()`：true 即 CONNECTED、false 即 DISCONNECTED
- *      （12-23 21:18 实车正向：车机上电且手机已连车机 BT → true；断开/断电 → false）；
- *   ② **仅反射抛异常时**才回落 8-profile 循环（老 ROM 兼容路径）；
- *   ③ **不要用全局 `getProfileConnectionState`**（pstate）：实测 HFP 在车机已断开时也恒为 2，
- *      会造成假阴性（docs/134）；7 个经典 profile 的 `bm.getConnectedDevices()` 在 API 37
- *      全抛 `Profile not supported: N`，仅 GATT 能返回且列表不含车机。
- *   （12-14 版曾用「无参失败再试带参 isConnected(int)」双签名兜底；6.3.9 实测无参反射在
- *   OS3/OS4 都可用，带参版属 dead code，按图去掉，改回落 profile 循环。）
- * 它在 API 31 起标 deprecated（替代品 `BluetoothManager.getConnectionState(dev, profile)` 同样只支持
- * GATT，对 HFP 无用），但 API 仍工作，且 docs/74 已核过它走 `AdapterServiceBinder` 门禁、
- * uid 1002 白名单放行。想要 profile 级细分再换
- * `BluetoothAdapter.getProfileProxy()` + `BluetoothProfile.getConnectedDevices()`（B 案）。
- *
  * 【权限】`BLUETOOTH_CONNECT`：本进程 uid 1002（android.uid.bluetooth）天然持有；
- * 且小米的 `bluetooth_restricte_state` 白名单对 appId 1002 无条件放行（`docs/74 §2.1`，
- * OS3.0.314.0 的 `Utils.isAllowToConnect` 已实证同款 0x3ea/0x3e8 豁免）。
+ * 且小米的 `bluetooth_restricte_state` 白名单对 appId 1002 无条件放行（`docs/74 §2.1`）。
+ *
+ * 【6.3.6 排障增强（docs/131）】
+ * 12-23 01:11 行驶中触发落锁时 `state()` 没返回 CONNECTED（无 `BLE_CARBT_SKIP`），
+ * 但用户确认当时手机已连车机 BT；旧实现把所有异常静默吞成 UNKNOWN/DISCONNECTED，
+ * 现场无任何痕迹。本次只加**判定日志**与**两级设备级兜底**，判定语义不变：
+ *  · 每次判定打一行 `BLE_CARBT state=…|reason=…|mac=…|lookup=…|profiles=…|pstate=…`；
+ *  · 兜底①：`getBondedDevices()` 失败/没找到时，用 `getRemoteDevice(mac)` 直接构造设备对象；
+ *  · 兜底②：所有 profile 查询都抛异常时，反射试 `BluetoothDevice.isConnected()`（设备级，
+ *    不会把耳机误判成车机；全局 `getProfileConnectionState` 只写进日志供排障，不参与判定）。
  */
 public final class BleCarBt {
 
@@ -64,16 +50,14 @@ public final class BleCarBt {
     /** 无法判断：没选车机 / 适配器不可用 / 查询异常。**调用方按"未连接"的既有路径走**。 */
     public static final int UNKNOWN = -1;
 
+    private static final String TAG = "BLE_CARBT";
+
     /**
-     * 参与判定的 profile —— **仅作首选判据（反射 isConnected）抛异常时的兜底**（老 ROM 兼容路径）。
+     * 参与判定的 profile。
      *
      * 【为什么是一组而不是单个】实测本机对 `元Pro` 只有 HFP 连得上、A2DP 两次都失败
      * （`docs/79 §1`，19:36:18/19:36:19 两次 CONNECTING→DISCONNECTED）。只看 A2DP 会
      * 永远判"未连接"；只看 HEADSET 又会漏掉"只连了媒体"的车主。所以**任一 profile 连上即算已连接**。
-     *
-     * ⚠️ API 37（OS4）实测：7 个经典 profile 的 `bm.getConnectedDevices()` 全抛
-     * `IllegalArgumentException("Profile not supported: N")`，只有 GATT 返回列表且不含车机
-     * （docs/134）——这条兜底在 OS4 上基本恒 DISCONNECTED，只在反射不可用的老 ROM 上有效。
      */
     private static final int[] PROFILES = {
             BluetoothProfile.HEADSET,   // 1  HFP —— 本机车机实际走这条
@@ -111,47 +95,93 @@ public final class BleCarBt {
      */
     public static int state() {
         final String mac = configuredMac();
-        if (mac.isEmpty()) return UNKNOWN;                 // 用户没选 ⇒ 判据不生效
+        if (mac.isEmpty()) {
+            log("unknown", "macEmpty", mac, "", "");
+            return UNKNOWN;                                 // 用户没选 ⇒ 判据不生效
+        }
 
         final Context ctx = BleEnv.ctx();
-        if (ctx == null) return UNKNOWN;
+        if (ctx == null) {
+            log("unknown", "ctxNull", mac, "", "");
+            return UNKNOWN;
+        }
 
         try {
             BluetoothManager bm = (BluetoothManager) ctx.getSystemService(Context.BLUETOOTH_SERVICE);
-            if (bm == null) return UNKNOWN;
+            if (bm == null) {
+                log("unknown", "bmNull", mac, "", "");
+                return UNKNOWN;
+            }
             BluetoothAdapter ad = bm.getAdapter();
-            if (ad == null || !ad.isEnabled()) return DISCONNECTED;   // 蓝牙关 ⇒ 不可能已连接
-            // 小米半开（BLE_ON）时 isEnabled() 为 false 但 LE 还在跑；本判据只关心 BR/EDR 链路，
-            // 半开态下游标也是"未连接"，与既有行为一致（那种时候走车况判据）。
-
-            BluetoothDevice dev = device(ad, mac);
-            if (dev == null) return UNKNOWN;               // 没配对/已重配对 ⇒ 让调用方回落到既有判据
-
-            // ① 首选：反射无参 `BluetoothDevice.isConnected()`（docs/134 实车正向验证：
-            //    12-23 21:18 车机上电且手机已连车机 BT → true；断开/断电 → false）。
-            //    true 即 CONNECTED、false 即 DISCONNECTED —— 能拿到布尔答案就直接返回。
-            //    注意：不要用 getProfileConnectionState（HFP pstate 断开时也恒为 2，假阴性，docs/134）。
-            try {
-                Object r = BluetoothDevice.class.getMethod("isConnected").invoke(dev);
-                if (Boolean.TRUE.equals(r)) return CONNECTED;
+            if (ad == null) {
+                log("disconnected", "adapterNull", mac, "", "");
                 return DISCONNECTED;
-            } catch (Throwable ignored) {
-                // ② 反射抛异常（方法不存在/不可调用）→ 才回落 profile 循环（老 ROM 兼容）
+            }
+            if (!ad.isEnabled()) {
+                // 小米半开（BLE_ON）时 isEnabled() 为 false 但 LE 还在跑；本判据只关心 BR/EDR 链路，
+                // 半开态下游标也是"未连接"，与既有行为一致（那种时候走车况判据）。
+                log("disconnected", "btOff", mac, "", "");
+                return DISCONNECTED;
             }
 
-            // 兜底：遍历 profile 调 BluetoothManager.getConnectedDevices(profile)。
-            // API 37 实测 7 个经典 profile 全抛 "Profile not supported: N"、仅 GATT 能返回
-            // 且列表不含车机（docs/134），故这里基本走到底 return DISCONNECTED；
-            // 逐 profile catch，避免单个失败拖累其它。
-            for (int profile : PROFILES) {
+            Lookup lk = findBonded(ad, mac);
+            BluetoothDevice dev = lk.dev;
+            String lookup = lk.note;
+            if (dev == null) {
+                // 兜底①：不依赖 getBondedDevices（它可能因权限/厂商实现抛异常），直接按地址构造。
                 try {
-                    List<BluetoothDevice> list = bm.getConnectedDevices(profile);
-                    if (list != null && list.contains(dev)) return CONNECTED;
-                } catch (Throwable ignored) {
+                    dev = ad.getRemoteDevice(mac);
+                    if (dev != null) lookup = lookup + "->remoteDevice";
+                } catch (Throwable t) {
+                    lookup = lookup + "|remoteErr:" + t.getClass().getSimpleName();
                 }
             }
+            if (dev == null) {
+                log("unknown", "noDevice", mac, lookup, "");
+                return UNKNOWN;                             // 没配对/已重配对 ⇒ 让调用方回落到既有判据
+            }
+
+            // 6.3.9：设备级 BluetoothDevice.isConnected() 作首选判据（6.3.8 实车正向验证通过）：
+            // 12-23 21:18 车机上电且手机连车机 BT 时 isConnected=true，断开后 false。
+            // 反面：API 37 上 7 个经典 profile 调 bm.getConnectedDevices() 全抛
+            // "Profile not supported: N"；全局 pstate=HFP:2 在断开时也恒为 2（不可信）。
+            // 因此 isConnected() 能给出布尔答案就直接返回，profile 循环只留作反射失败时的兜底。
+            String d;
+            try {
+                Object r = BluetoothDevice.class.getMethod("isConnected").invoke(dev);
+                d = "isConnected=" + r;
+                if (Boolean.TRUE.equals(r)) {
+                    log("connected", "device.isConnected", mac, lookup, d + "|" + pstate(ad));
+                    return CONNECTED;
+                }
+                log("disconnected", "device.isConnected", mac, lookup, d + "|" + pstate(ad));
+                return DISCONNECTED;
+            } catch (Throwable t) {
+                d = "isConnected!" + err(t);
+            }
+
+            StringBuilder prof = new StringBuilder(d).append(' ');
+            boolean allFailed = true;
+            for (int profile : PROFILES) {
+                final String name = profileName(profile);
+                try {
+                    List<BluetoothDevice> list = bm.getConnectedDevices(profile);
+                    allFailed = false;
+                    final boolean hit = list != null && list.contains(dev);
+                    prof.append(name).append('=').append(hit ? "Y" : (list == null ? "null" : String.valueOf(list.size()))).append(' ');
+                    if (hit) {
+                        log("connected", "profile:" + name, mac, lookup, prof + "|" + pstate(ad));
+                        return CONNECTED;
+                    }
+                } catch (Throwable t) {
+                    prof.append(name).append('!').append(err(t)).append(' ');
+                }
+            }
+            log("disconnected", allFailed ? "allProfilesFailed" : "noProfile", mac, lookup,
+                    prof + "|" + pstate(ad));
             return DISCONNECTED;
         } catch (Throwable t) {
+            log("unknown", "err:" + t.getClass().getSimpleName(), mac, "", "");
             return UNKNOWN;
         }
     }
@@ -162,9 +192,14 @@ public final class BleCarBt {
     }
 
     /** 按 MAC 取已配对设备；60 s 内复用同一个对象（`BluetoothDevice` 本身不可变，安全）。 */
-    private static BluetoothDevice device(BluetoothAdapter ad, String mac) {
+    private static Lookup findBonded(BluetoothAdapter ad, String mac) {
+        final Lookup r = new Lookup();
         final long now = System.currentTimeMillis();
-        if (mac.equals(sDevMac) && sDev != null && now - sDevTs < 60_000L) return sDev;
+        if (mac.equals(sDevMac) && sDev != null && now - sDevTs < 60_000L) {
+            r.dev = sDev;
+            r.note = "cache";
+            return r;
+        }
         try {
             Set<BluetoothDevice> bonded = ad.getBondedDevices();
             if (bonded != null) {
@@ -174,15 +209,79 @@ public final class BleCarBt {
                         sDev = d;
                         sDevMac = mac;
                         sDevTs = now;
-                        return d;
+                        r.dev = d;
+                        r.note = "bonded";
+                        return r;
                     }
                 }
+                r.note = "notBonded(" + bonded.size() + ")";
+            } else {
+                r.note = "bondedNull";
             }
-        } catch (Throwable ignored) {
+        } catch (Throwable t) {
+            r.note = "bondedErr:" + t.getClass().getSimpleName();
         }
         sDev = null;
         sDevMac = mac;
         sDevTs = now;      // 未找到也记时间，避免每帧都打一次 getBondedDevices
-        return null;
+        return r;
+    }
+
+    private static final class Lookup {
+        BluetoothDevice dev;
+        String note = "";
+    }
+
+    /** 异常摘要：类名:message，截断避免日志过长（message 为空时只给类名）。 */
+    private static String err(Throwable t) {
+        String m = t.getMessage();
+        if (m == null || m.isEmpty()) return t.getClass().getSimpleName();
+        m = m.replace('\n', ' ').trim();
+        if (m.length() > 48) m = m.substring(0, 48) + "…";
+        return t.getClass().getSimpleName() + ":" + m;
+    }
+
+    private static String profileName(int profile) {
+        switch (profile) {
+            case BluetoothProfile.HEADSET: return "HFP";
+            case BluetoothProfile.A2DP: return "A2DP";
+            case BluetoothProfile.GATT: return "GATT";
+            case 11: return "A2DP_SINK";
+            case 12: return "AVRCP";
+            case 6: return "PBAP";
+            case 9: return "MAP";
+            case 4: return "HID";
+            default: return String.valueOf(profile);
+        }
+    }
+
+    /** 诊断用：全局 profile 连接态（2=已连接）。只写日志，**不参与判定**（会把耳机误算成车机）。 */
+    private static String pstate(BluetoothAdapter ad) {
+        StringBuilder sb = new StringBuilder("pstate=");
+        int[] ps = {BluetoothProfile.HEADSET, BluetoothProfile.A2DP};
+        for (int p : ps) {
+            if (sb.length() > 7) sb.append(',');
+            sb.append(profileName(p)).append(':');
+            try {
+                sb.append(ad.getProfileConnectionState(p));
+            } catch (Throwable t) {
+                sb.append('!').append(t.getClass().getSimpleName());
+            }
+        }
+        return sb.toString();
+    }
+
+    /** 判定留痕：任何分支都打一行（排障「到底走了哪条路」全靠它）。 */
+    private static void log(String state, String reason, String mac, String lookup, String detail) {
+        try {
+            StringBuilder sb = new StringBuilder();
+            sb.append("state=").append(state).append("|reason=").append(reason);
+            if (mac != null && !mac.isEmpty()) sb.append("|mac=").append(mac);
+            if (lookup != null && !lookup.isEmpty()) sb.append("|lookup=").append(lookup);
+            if (detail != null && !detail.isEmpty()) sb.append('|').append(detail);
+            EventLog.INSTANCE.debug(TAG, sb.toString());
+        } catch (Throwable ignored) {
+            // 日志失败绝不影响判定
+        }
     }
 }

@@ -32,6 +32,18 @@ object TsmclientWaker {
 
     private const val TSM_PKG = "com.miui.tsmclient"
 
+    /**
+     * 「重启小米智能卡」root 命令：**先强停再显式广播拉起**（两步缺一不可，见类注释）。
+     *
+     * 2026-12-20 起设置页右上角「系统操作」菜单的「重启小米智能卡」也用这一条
+     * （与 [wakeIfStale] 同口径，避免两处命令漂移）。
+     */
+    fun restartCommand(): String =
+        "am force-stop $TSM_PKG; sleep 1; " +
+            "am broadcast -n $TSM_PKG/" +
+            "com.xiaomi.push.service.receivers.PingReceiver" +
+            " -a com.xiaomi.push.PING --include-stopped-packages"
+
     /** 拉起后等注入 + 三态上报 + Provider 落 SP 的预留时间。 */
     private const val SETTLE_MS = 8_000L
 
@@ -61,10 +73,7 @@ object TsmclientWaker {
                     // 新进程重新注入当前模块的 dex → 三态上报 → ver 刷新。
                     // 真机实测（2026-11-13 20:43）：force-stop → 广播 → 新 pid 注入
                     // → `TSM_UI_DATA_SEND kind=hook ok=true` → SP ver=当前版本。
-                    val cmd = "am force-stop $TSM_PKG; sleep 1; " +
-                            "am broadcast -n $TSM_PKG/" +
-                            "com.xiaomi.push.service.receivers.PingReceiver" +
-                            " -a com.xiaomi.push.PING --include-stopped-packages"
+                    val cmd = restartCommand()
                     val ok = RootShell.execOk(cmd, 12)
                     EventLog.info(
                         "NFC_WAKE_TSM",

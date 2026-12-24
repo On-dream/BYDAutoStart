@@ -37,7 +37,8 @@ public final class TsmNfcLog {
         Log.i(TAG, line);
         try {
             if (ctx != null) {
-                EventLog.INSTANCE.ensureInit(ctx.getFilesDir());
+                // 6.1.29：NFC 链路日志 128 KB（与 NfcLocalExec.init 一致）
+                EventLog.INSTANCE.ensureInit(ctx.getFilesDir(), 128);
             }
             EventLog.INSTANCE.logExternal("INFO", "TSM_" + tag, flat(line));
         } catch (Throwable t) {

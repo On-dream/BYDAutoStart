@@ -127,7 +127,9 @@ public final class IslandController {
 
             String type = b.getString(IslandEvent.K_TYPE, "");
             String lockMode = b.getString(IslandEvent.K_LOCK_MODE, IslandEvent.LM_LOCK);
-            String failKind = b.getString(IslandEvent.K_FAIL_KIND, IslandEvent.FK_BOTH);
+            // 6.1.34：缺省值按类型区分 —— 只有 LOCK_FAIL 缺省按 FK_BOTH；LOCK_REPORT 缺省=空串（成功）。
+            String failKind = b.getString(IslandEvent.K_FAIL_KIND,
+                    IslandEvent.TYPE_LOCK_FAIL.equals(type) ? IslandEvent.FK_BOTH : "");
             if (IslandEvent.TYPE_UNLOCKED_WARN.equals(type)) {
                 // 【非岛事件】不进岛管线：既不能走 `IslandPayload.build`（会拼出一条
                 // 没有 island 结构的畸形 JSON），也不能碰岛计时器 —— 否则

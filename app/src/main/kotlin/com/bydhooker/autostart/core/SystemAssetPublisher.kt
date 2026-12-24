@@ -119,6 +119,9 @@ object SystemAssetPublisher {
         append("mode=").append(ConfigStore.mode).append("\n")
         append("windowSeconds=").append(ConfigStore.windowSeconds).append("\n")
         append("pollIntervalMs=").append(ConfigStore.pollIntervalMs).append("\n")
+        // 6.3.0（docs/125）：三击上电独立配置（与 APP 的 enabled/mode 剥离）
+        append("tripleAutoPower=").append(ConfigStore.tripleAutoPower).append("\n")
+        append("triplePowerMode=").append(ConfigStore.triplePowerMode).append("\n")
     }
 
     // ---------------------------------------------------------------- 只同步配置（v3.3.2）

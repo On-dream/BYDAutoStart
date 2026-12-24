@@ -17,7 +17,8 @@ object ModuleBridgeHost {
 
     fun init(hostFilesDir: java.io.File) {
         filesDir = hostFilesDir
-        EventLog.init(hostFilesDir)
+        // 6.1.29：官方 App 进程日志上限 128 KB（与 XposedModuleEntry.assemble 的 init 一致）
+        EventLog.init(hostFilesDir, 128)
         // ⚠️ 宿主侧**不用 Keystore**，改用软件密钥 + CBC（架构 C · 2026-11-13）。
         //
         // 【为什么】宿主进程里的 Keystore 一直不稳定：同一份 cred.bin，

@@ -100,7 +100,8 @@ public final class InjectableExec {
             sWorkDir = dir;
 
             // ① 日志：EventLog 复用现成的掩码 / 裁剪 / 导出逻辑，只是换个落盘位置
-            EventLog.INSTANCE.init(new File(DEFAULT_LOG_DIR));
+            //    6.1.29：三击（system_server）链路日志缩减到 128 KB
+            EventLog.INSTANCE.init(new File(DEFAULT_LOG_DIR), 128);
             EventLog.INSTANCE.info("EXEC_INIT", "system_server 侧执行层初始化|workDir=" + dir);
 
             // ② 白盒 so：必须在第一次发请求之前就绪（WatchRequest 内部要用它加密）
@@ -176,24 +177,25 @@ public final class InjectableExec {
             }
             EventLog.INSTANCE.info("EXEC_TRIPLE", "解锁指令已受理（code=0）");
 
-            // ── 上电方式：**直接照用「APP 解锁自动上电」里用户选的那套**（2026-11-13 19:2x）──
+            // ── 上电方式：三击自己的独立配置（`docs/125`，6.3.0 与 APP 方案剥离）──
             //
-            // 不新增任何三击专属档位。enabled / mode 两个值来自 system 侧 DE 配置快照
-            // （模块 App 每次发布资产时写入 /data/system/bydhk/config.txt），语义与首页完全一致：
-            //   · enabled=false → 只解锁，不上电
-            //   · mode=M1      → 走 TriggerSource → WindowManager 开 60 s 窗口等主驾门开
-            //   · mode=M2      → 下面这段已验证的「解锁后 1 s 直接上电」快路径
+            // enabled / mode 两个值来自 system 侧 DE 配置快照（模块 App 每次发布资产/
+            // 设置页改值都写入 /data/system/bydhk/config.txt），键名 tripleAutoPower /
+            // triplePowerMode，与 APP 方案的 enabled / mode **互不影响**：
+            //   · tripleAutoPower=false → 只解锁，不上电
+            //   · triplePowerMode=M1    → 走统一窗口入口开 60 s 窗口等主驾门开
+            //   · triplePowerMode=M2    → 下面这段「解锁后 1 s 直接上电」快路径
             //
             // 【为什么 M1 现在能跑】第一期不敢做，是因为 M1 窗口会调 WindowWakeLock /
             // HostWindowKeeper，两者都要 Context（system_server 没有 Application）。
             // 第三期已把整套 B 架构保活删除 ⇒ 窗口逻辑只剩纯 JVM 的 StatusPoller +
             // NetExecutor + Gate，system_server 里可原地运行，0.4 探针实测定时精度
             // avg=983ms / max=1000ms / over2s=0，不需要 Wakelock。
-            if (!ConfigStore.INSTANCE.getEnabled()) {
-                EventLog.INSTANCE.info("EXEC_TRIPLE", "自动上电总开关关闭：只解锁不上电");
+            if (!ConfigStore.INSTANCE.getTripleAutoPower()) {
+                EventLog.INSTANCE.info("EXEC_TRIPLE", "三击自动上电开关关闭：只解锁不上电");
                 return true;
             }
-            String mode = ConfigStore.INSTANCE.getMode();
+            String mode = ConfigStore.INSTANCE.getTriplePowerMode();
             if (!"M2".equalsIgnoreCase(mode)) {
                 // 幂等补一次：万一 init 阶段注入失败，这里还能救回来。
                 // 没有数据源就别开窗 —— 开一个「永远不轮询」的 60 s 窗口只会让用户白等。
@@ -203,10 +205,10 @@ public final class InjectableExec {
                     return true;
                 }
                 EventLog.INSTANCE.info("EXEC_TRIPLE",
-                        "按 APP 方案的「开门上电」开窗（mode=" + mode + "），复用统一入口");
-                // 完整复用 APP 方案的门控与 M1 窗口实例（同一 T0 / alreadySent / 状态机），
-                // 日志里的来源会是「电源键三击」。
-                TriggerSource.INSTANCE.onUnlockCommand("triple", ts);
+                        "按三击方案的「开门上电」开窗（triplePowerMode=" + mode + "），走统一窗口入口");
+                // 三击专用入口：只认 tripleAutoPower/triplePowerMode，不受 APP 方案
+                // enabled/mode 影响；窗口/日志来源仍是「电源键三击」。
+                TriggerSource.INSTANCE.onTripleUnlockCommand(ts);
                 return true;
             }
             // ── 解锁先出，固定延迟 1 s 后再发上电（2026-11-13 17:2x 用户拍板）──
@@ -291,8 +293,12 @@ public final class InjectableExec {
         m.put("mode", sConfig.mode);
         m.put("windowSeconds", Integer.valueOf(sConfig.windowSeconds));
         m.put("pollIntervalMs", Integer.valueOf(sConfig.pollIntervalMs));
+        m.put("tripleAutoPower", Boolean.valueOf(sConfig.tripleAutoPower));
+        m.put("triplePowerMode", sConfig.triplePowerMode);
         ConfigStore.INSTANCE.syncFromSnapshot(m);
         EventLog.INSTANCE.info("EXEC_CFG", "enabled=" + sConfig.enabled + "|mode=" + sConfig.mode
-                + "|window=" + sConfig.windowSeconds + "|poll=" + sConfig.pollIntervalMs);
+                + "|window=" + sConfig.windowSeconds + "|poll=" + sConfig.pollIntervalMs
+                + "|tripleAutoPower=" + sConfig.tripleAutoPower
+                + "|triplePowerMode=" + sConfig.triplePowerMode);
     }
 }

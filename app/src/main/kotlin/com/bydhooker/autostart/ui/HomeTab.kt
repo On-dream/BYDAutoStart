@@ -64,6 +64,12 @@ fun HomeTab(topInset: Dp = 0.dp) {
         // Step 2L：原先这里还有一个 8.dp Spacer 充当卡间距，现由 LazyColumn 的
         // spacedBy(12.dp) 统一承担，故一并删除。
         item { MergedCard() }
+        // ①-T 三击电源键解锁自动上电（`docs/125`，6.3.0）：与 APP 方案选项剥离后的
+        // 三击专属卡片，**只在设置页「三击电源键解锁」开关打开时可见**。
+        // 位置紧跟 APP 卡（同为解锁触发源的上电模式选择），NFC 卡保持在它之后。
+        if (SettingsState.tripleEnabled) {
+            item { TriplePowerCard() }
+        }
         // ①-N NFC 方案卡（`docs/30` §5.10.1 / `docs/28` §1.3 ⑦）。
         // **显示条件 = L1+L2+L3 全绿**（`docs/29` §5.1 Q2=乙；L4 心跳不作门槛）——
         // Hook 没装上时这张卡根本点不动，显示出来只会误导，所以整卡隐藏（不置灰、不留占位）。
@@ -128,7 +134,11 @@ private fun homeNoticeLines(): List<String> = when {
             "请在LSPosed框架激活模块、勾选作用域，并前往root管理器授予模块root权限",
             "当前仅可查看，配置与授权暂不可用",
         )
-    !SettingsState.enabled ->
+    // 6.3.0（docs/125）：`enabled` 只是 APP 方案开关（三击/NFC/BLE 各有独立开关）。
+    // 原实现只看 `!enabled` ⇒ 关掉 APP 卡后仍提示「模块已关闭」，与三击/NFC/BLE 仍工作矛盾；
+    // 改为四条触发源全部关闭时才提示（三击看解锁开关 tripleEnabled）。
+    !SettingsState.enabled && !SettingsState.tripleEnabled &&
+        !SettingsState.nfcEnabled && !SettingsState.bleEnabled ->
         listOf("模块已关闭，不会拦截或下发任何指令")
     !SettingsState.credPresent -> emptyList()  // 2026-11-10 按用户要求删除该提示行
     else -> emptyList()  // EXPIRING 文案待宿主回传通道（架构 A：T04 无通道不出现）
@@ -170,6 +180,48 @@ private fun MergedCard() {
             summary = "解锁后自动上电",
             selected = SettingsState.mode == "M2",
             onClick = { XposedServiceGate.writeMode("M2") },
+            colors = RadioButtonPreferenceDefaults.radioButtonPreferenceColors(),
+            radioButtonLocation = RadioButtonLocation.Start,
+            enabled = editable,
+        )
+    }
+}
+
+/**
+ * ①-T 三击电源键解锁自动上电卡（`docs/125`，6.3.0）。
+ *
+ * 与 [MergedCard]/[NfcSchemeCard] 严格同款：`BhCard` + `SwitchPreference` + 两行
+ * `RadioButtonPreference`（`开门上电` / `解锁上电`），只是标题与开关/模式字段独立。
+ *
+ * 【显示条件】由 [HomeTab] 按 `SettingsState.tripleEnabled` 决定（设置页三击开关关闭时
+ * 整卡不渲染）；本卡自身不重复判断，避免两处口径漂移。
+ * 【独立配置】`tripleAutoPower/triplePowerMode`，不再读写 APP 方案的 `enabled/mode`。
+ */
+@Composable
+private fun TriplePowerCard() {
+    BhCard {
+        SwitchPreference(
+            checked = SettingsState.bridgeAvailable && SettingsState.tripleAutoPower,
+            onCheckedChange = { v -> XposedServiceGate.writeTripleAutoPower(v) },
+            title = "三击电源键解锁自动上电",
+            enabled = SettingsState.bridgeAvailable,
+        )
+        CardDivider()
+        val editable = triplePowerEditable()
+        RadioButtonPreference(
+            title = "开门上电",
+            summary = "解锁后窗口期内打开主驾门上电",
+            selected = SettingsState.triplePowerMode == "M1",
+            onClick = { XposedServiceGate.writeTriplePowerMode("M1") },
+            colors = RadioButtonPreferenceDefaults.radioButtonPreferenceColors(),
+            radioButtonLocation = RadioButtonLocation.Start,
+            enabled = editable,
+        )
+        RadioButtonPreference(
+            title = "解锁上电",
+            summary = "解锁后自动上电",
+            selected = SettingsState.triplePowerMode == "M2",
+            onClick = { XposedServiceGate.writeTriplePowerMode("M2") },
             colors = RadioButtonPreferenceDefaults.radioButtonPreferenceColors(),
             radioButtonLocation = RadioButtonLocation.Start,
             enabled = editable,

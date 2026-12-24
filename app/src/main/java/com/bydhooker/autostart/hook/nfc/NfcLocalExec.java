@@ -108,7 +108,8 @@ public final class NfcLocalExec {
         sFilesDir = filesDir;
 
         // ① 日志（tsmclient 私有目录；v3.0 起刷卡事件 TsmNfcLog 也委托写进这一份）
-        EventLog.INSTANCE.init(filesDir);
+        //    6.1.29：NFC 链路日志缩减到 128 KB
+        EventLog.INSTANCE.init(filesDir, 128);
         EventLog.INSTANCE.info(TAG, "tsmclient 就地执行层装配开始|dir=" + filesDir);
 
         if (sp == null) {

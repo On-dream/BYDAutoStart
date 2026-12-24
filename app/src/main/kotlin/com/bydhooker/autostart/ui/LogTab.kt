@@ -27,13 +27,22 @@ import top.yukonga.miuix.kmp.basic.Button
 import top.yukonga.miuix.kmp.basic.ButtonDefaults
 import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.icon.MiuixIcons
-import top.yukonga.miuix.kmp.icon.extended.Delete
-import top.yukonga.miuix.kmp.icon.extended.Info
-import top.yukonga.miuix.kmp.icon.extended.Ok
-import top.yukonga.miuix.kmp.icon.extended.Refresh
-import top.yukonga.miuix.kmp.icon.extended.Share
-import top.yukonga.miuix.kmp.icon.extended.Timer
+import top.yukonga.miuix.kmp.icon.symbol.Delete
+import top.yukonga.miuix.kmp.icon.symbol.Info
+import top.yukonga.miuix.kmp.icon.symbol.Ok
+import top.yukonga.miuix.kmp.icon.symbol.Refresh
+import top.yukonga.miuix.kmp.icon.symbol.Share
+import top.yukonga.miuix.kmp.icon.symbol.Timer
+import top.yukonga.miuix.kmp.symbol.toImageVector
 import top.yukonga.miuix.kmp.theme.MiuixTheme
+
+/** miuix rc06：图标换为 miuix-icons-symbol（`MiuixIcons.Symbol.*`），按需物化一次并缓存。 */
+private val icOk by lazy { MiuixIcons.Symbol.Ok.toImageVector() }
+private val icTimer by lazy { MiuixIcons.Symbol.Timer.toImageVector() }
+private val icRefresh by lazy { MiuixIcons.Symbol.Refresh.toImageVector() }
+private val icInfo by lazy { MiuixIcons.Symbol.Info.toImageVector() }
+private val icDelete by lazy { MiuixIcons.Symbol.Delete.toImageVector() }
+private val icShare by lazy { MiuixIcons.Symbol.Share.toImageVector() }
 
 /**
  * 日志 Tab（`18` §4.2）：① 最近一次判定 → ② 事件列表（两行式、最新在上）→ ③ 清空/导出。
@@ -317,10 +326,10 @@ private fun EventRow(e: com.bydhooker.autostart.model.LogEntry) {
 @Composable
 private fun VerdictIcon(event: String, level: String) {
     val icon = when (event) {
-        "GATE_HIT" -> MiuixIcons.Ok
-        "WINDOW_OPEN" -> MiuixIcons.Timer
-        "WINDOW_REFRESH" -> MiuixIcons.Refresh
-        else -> MiuixIcons.Info
+        "GATE_HIT" -> icOk
+        "WINDOW_OPEN" -> icTimer
+        "WINDOW_REFRESH" -> icRefresh
+        else -> icInfo
     }
     val tint = when (level) {
         "ERROR" -> BhColors.error(isDarkMode())
@@ -397,7 +406,7 @@ private fun LogActions() {
             ),
         ) {
             Icon(
-                imageVector = MiuixIcons.Delete,
+                imageVector = icDelete,
                 contentDescription = null,
                 modifier = Modifier.size(18.dp),
                 tint = MiuixTheme.colorScheme.error,
@@ -441,7 +450,7 @@ private fun LogActions() {
             ),
         ) {
             Icon(
-                imageVector = MiuixIcons.Share,
+                imageVector = icShare,
                 contentDescription = null,
                 modifier = Modifier.size(18.dp),
                 tint = exportTint,

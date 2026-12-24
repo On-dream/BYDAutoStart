@@ -12,9 +12,13 @@ import androidx.compose.ui.unit.dp
 import android.widget.Toast
 import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.icon.MiuixIcons
-import top.yukonga.miuix.kmp.icon.extended.Update
+import top.yukonga.miuix.kmp.icon.symbol.Update
 import top.yukonga.miuix.kmp.preference.ArrowPreference
+import top.yukonga.miuix.kmp.symbol.toImageVector
 import top.yukonga.miuix.kmp.theme.MiuixTheme
+
+/** miuix rc06：`icon.extended.Update` 已删 → `MiuixIcons.Symbol.Update` 物化为 ImageVector 缓存。 */
+private val icUpdate by lazy { MiuixIcons.Symbol.Update.toImageVector() }
 
 /**
  * 「支持与关于」卡片（**2026-11-10 新增**，设置页）。
@@ -55,7 +59,7 @@ fun SupportCard() {
             summary = "关注酷安",
             startAction = {
                 Icon(
-                    imageVector = MiuixIcons.Update,
+                    imageVector = icUpdate,
                     contentDescription = "追踪更新",
                     modifier = Modifier.size(24.dp),
                     tint = MiuixTheme.colorScheme.onSurface,
