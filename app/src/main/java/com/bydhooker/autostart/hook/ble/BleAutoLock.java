@@ -174,6 +174,9 @@ public final class BleAutoLock {
      */
     public static void onLockBlocked() {
         sAttempted.set(false);
+        // 落锁被挡（pg=3/行驶/车机 BT）后下次会重试：此时 ONCE_LOCK 已被上一次消费成
+        // OS_USED，不重清槽则下次 beginOnceNoWake 静默失败 → 未知放行。清槽让重试重新取基线。
+        BleStatusCache.resetOnce(BleStatusCache.ONCE_LOCK, "落锁被挡，重试前清槽");
     }
 
     /**

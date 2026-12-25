@@ -13,6 +13,7 @@ import com.bydhooker.autostart.hook.ble.BleAutoLock
 import com.bydhooker.autostart.hook.ble.BleCarBt
 import com.bydhooker.autostart.hook.ble.BleEnv
 import com.bydhooker.autostart.hook.ble.BleLocalExec
+import com.bydhooker.autostart.hook.ble.BleStatusCache
 import com.bydhooker.autostart.island.IslandEvent
 
 /**
@@ -207,6 +208,10 @@ object BleFlow {
     fun onApproach(now: Long, wallNow: Long, address: String?): Boolean {
         return try {
             val p = port ?: return false
+            // 新一轮靠近：清落锁基线槽（ONCE_LOCK）。原来只在广播命中 BLE_HIT 时清，
+            // 连接口径/云端命中不经过 BLE_HIT ⇒ 前一轮落锁 consume 成 OS_USED 后再也不清，
+            // 落锁前 beginOnceNoWake 直接 false（无日志）→ powerGear/车速永远未知、按 U4 放行。
+            BleStatusCache.resetOnce(BleStatusCache.ONCE_LOCK, "新命中（靠近）")
             // ── 解锁闸门（6.1.27 用户口径：档位判据换成车速/上电状态）──
             val g = BleGates.unlock(now, p)
             if (g.blocked) {

@@ -488,8 +488,13 @@ android {
         //  版本名接续主库最新 tag v6.4.0（该 tag 对应源码 6.3.13 / vc 663）；vc +1 = 664。
         // 6.4.2（docs/140）：BLE 页「使用须知」的「第一次使用」「开关的作用」补「选择车机蓝牙」介绍
         //  （已配对车机媒体蓝牙 → 判断车是否仍上电；开关打开后才能选）；docs/ble-guide-copy.txt 同步。
-        versionCode = 665
-        versionName = "6.4.2"
+        // 6.4.3（docs/141）：修复落锁基线 ONCE_LOCK 槽卡死——靠近命中（含连接口径/云端）
+        //  在 BleFlow.onApproach 清槽、落锁被挡在 onLockBlocked 清槽、beginOnceNoWake 槽位占用补日志。
+        // 6.4.4（docs/145）：夜间 Doze 框架锚点——com.xiaomi.bluetooth 进程内 hook
+        //  PowerManager.isDeviceIdleMode/isLightDeviceIdleMode，夜间且(夜间可用||会话)时返回 false；
+        //  覆盖 OS4 o0#A()/OS3 R5#A() 混淆名导致的 isAllowScan 命名 hook 失效（docs/143/144）。
+        versionCode = 667
+        versionName = "6.4.4"
 
 
         // 体积（2026-11-23）：只保留 arm64-v8a。

@@ -3,9 +3,11 @@ package com.bydhooker.autostart.hook.ble;
 import android.content.ContentResolver;
 import android.content.Context;
 import android.content.Intent;
+import android.os.PowerManager;
 import android.provider.Settings;
 
 import com.bydhooker.autostart.core.BleConfig;
+import com.bydhooker.autostart.core.BleHitDetector;
 import com.bydhooker.autostart.core.EventLog;
 
 import java.io.File;
@@ -39,10 +41,13 @@ import io.github.libxposed.api.XposedInterface;
  * 【为什么还要留着 isMiCarScan / isAllowScan 的 hook】
  * ① 它是本进程**唯一能稳定拿到真实 Context 与 MiuiScanManagerV2 实例**的入口
  *    （写 Settings.Global 与 restartThirdPartAppScan 都要用到）；
- * ② `isAllowScan()` 是「夜间不停扫」的唯一实现点，两个条件任一成立就返回 true：
+ * ② `isAllowScan()` 曾被认为是「夜间不停扫」的唯一实现点，两个条件任一成立就返回 true：
  *    · 用户开了「夜间可用」（`wantNightScan`，整夜扫）；
  *    · **我们正处在一个自己开的 BLE 会话里**（`TRIGGERED`，4.4.0 新增）——
  *      否则 22:00 系统停扫会让"帧断"被误判成"人走了"，半夜开车时误落锁。
+ *    ⚠️ 6.4.4 起（docs/143~145）：真正执行夜间停扫的是被混淆的 `o0#A()`/`R5#A()`，
+ *    这里命名 hook 只在 OS4 的 V2 壳上有效；跨版本不认名字的放行改由
+ *    {@link #hookDozeAnchor}（PowerManager doze 框架锚点）承担。
  * 3.5.1 起这两处**不再**顺带对账扫描参数（用户要求去掉实时检测）。
  *
  * 【恢复】Settings 是持久化的：若进程被杀，66/660 会跨重启残留。
@@ -58,14 +63,16 @@ public final class BleScanPolicyHook {
      * 三个策略 hook 的实际命中类名（装配日志 / `ble.ready` 用；空串 = 没挂上）。
      *
      * 【为什么不再写死类名】OS4 的宿主是 `MiuiScanManagerV2` + 其内部类 `$d`；
-     * OS3 整个类没了，扫描编排搬进 `MiuiFastConnectService`，接收器是独立的 `O4`。
-     * 见 {@link BleTargets}。**`isAllowScan` 在 OS3 上不存在**（夜间停扫机制被取消），
-     * 那里记为 SKIP 而非 MISS。
+     * OS3 整个类被混淆（Y5/R5，见 docs/144），扫描编排搬进 `MiuiFastConnectService`，接收器 `O4`。
+     * 见 {@link BleTargets}。方法名字面量 `isAllowScan` 在 OS3 上不存在 ⇒ 这里记为 SKIP，
+     * 夜间放行由 6.4.4 的 PowerManager Doze 锚点承担（不依赖混淆名）。
      */
     private static volatile String sMgrHit = "";
     private static volatile String sRcvHit = "";
     private static volatile boolean sAllowHit;
     private static volatile boolean sMiCarHit;
+    /** 夜间 Doze 框架锚点已挂上的 PowerManager 方法数（0~2）。 */
+    private static volatile int sDozeAnchorHits;
 
     public static String mgrHitClass() {
         return sMgrHit;
@@ -81,6 +88,10 @@ public final class BleScanPolicyHook {
 
     public static boolean miCarScanHooked() {
         return sMiCarHit;
+    }
+
+    public static boolean dozeAnchorHooked() {
+        return sDozeAnchorHits > 0;
     }
 
     /**
@@ -127,6 +138,7 @@ public final class BleScanPolicyHook {
     public static void install(XposedInterface xi, ClassLoader cl) {
         hookIsMiCarScan(xi, cl);
         hookIsAllowScan(xi, cl);
+        hookDozeAnchor(xi);
         hookScreenReceiver(xi, cl);
         hookServiceCtx(xi, cl);
         // 装配即对账：① 优化开着 → 立刻锁 66/660；② 优化已关但残留着 66/660 → 恢复原值。
@@ -247,10 +259,64 @@ public final class BleScanPolicyHook {
                 // 试下一个候选
             }
         }
-        // OS3 起小米取消了夜间停扫机制（`isAllowScan` 在整个 APK 字符串里出现 0 次），
-        // 因此这里是 SKIP 而不是 MISS：没有停扫就不需要"续扫"，功能上等价。
-        BleEnv.log("BLE_HOOK_SKIP", "isAllowScan() 无此机制，夜间续扫跳过（OS3 起取消停扫）|试过="
+        // 6.4.4 勘误（docs/143/144）：方法名字面量不存在 ≠ 机制不存在。OS4 实际停扫在
+        // o0#A()（V2 只是委托壳）、OS3 在 R5#A()/Y5#B()；R8 混淆后每版 OTA 名字都可能变，
+        // 所以这里仍记 SKIP（命名 hook 未挂上），真正的夜间放行由 hookDozeAnchor() 的
+        // 框架 API 锚点兜底（不认混淆名）。
+        BleEnv.log("BLE_HOOK_SKIP", "isAllowScan() 无此方法名（混淆名随 OTA 变）；夜间放行改由 PowerManager Doze 锚点承担|试过="
                 + tried + "|" + BleTargets.fingerprint());
+    }
+
+    // ---------------- 夜间 Doze 框架锚点（6.4.4，docs/145） ----------------
+
+    /**
+     * 夜间 Doze 框架锚点：不认混淆名，挂 `PowerManager.isDeviceIdleMode()/isLightDeviceIdleMode()`。
+     *
+     * 反编译证据（docs/143 OS4、docs/144 OS3）：两版蓝牙扩展里的扫描管理器都在
+     * 「22:00–05:59 夜间 + deep/light idle」时停第三方扫描；白天 06:00–21:59 直接放行。
+     * 真正做判断的方法被 R8 混淆成字母（OS4 `o0#A()`、OS3 `R5#A()`/`Y5#B()`），
+     * 而它们判断 doze 的唯一来源是 PowerManager 这两个**框架公有 API**（名字永不混淆）。
+     *
+     * 规则：仅在「夜间（22:00–05:59）且（用户开了夜间可用 wantNightScan() 或处在我们自己的
+     * BLE 会话 inSession()）」时返回 false → 管理器的 allow-scan 判定自然通过、不触发 stopScan。
+     * 白天或未授权时原样 chain.proceed()，避免影响蓝牙进程里其它耗电判断；
+     * 省电模式（POWER_SAVE_MODE_OPEN）分支不在本次范围（与 doze 无关，正常不启用）。
+     */
+    private static void hookDozeAnchor(XposedInterface xi) {
+        String[] names = {"isDeviceIdleMode", "isLightDeviceIdleMode"};
+        StringBuilder hit = new StringBuilder();
+        for (final String name : names) {
+            try {
+                Method target = PowerManager.class.getDeclaredMethod(name);
+                target.setAccessible(true);
+                xi.hook(target).intercept(new XposedInterface.Hooker() {
+                    @Override
+                    public Object intercept(XposedInterface.Chain chain) throws Throwable {
+                        try {
+                            if (BleConfig.INSTANCE.isNight()
+                                    && (BleConfig.INSTANCE.wantNightScan()
+                                        || BleHitDetector.INSTANCE.inSession())) {
+                                return Boolean.FALSE;
+                            }
+                        } catch (Throwable ignored) {
+                        }
+                        return chain.proceed();
+                    }
+                });
+                if (hit.length() > 0) hit.append('+');
+                hit.append(name);
+                sDozeAnchorHits++;
+            } catch (Throwable t) {
+                // 继续试另一个
+            }
+        }
+        if (sDozeAnchorHits > 0) {
+            BleEnv.log("BLE_HOOK_OK", "夜间Doze锚点已挂：PowerManager#" + hit
+                    + "|" + BleTargets.fingerprint());
+        } else {
+            BleEnv.warn("BLE_HOOK_MISS", "夜间Doze锚点全部失败（夜间停扫仍由系统控制）"
+                    + "|" + BleTargets.fingerprint());
+        }
     }
 
     // ---------------- 屏幕状态 ----------------

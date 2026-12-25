@@ -446,7 +446,11 @@ public final class BleStatusCache {
         if (purpose <= 0 || purpose >= ONCE_SLOTS) return false;
         final int gen;
         synchronized (ONCE_SYNC) {
-            if (sOnceState[purpose] != OS_NONE) return false;
+            if (sOnceState[purpose] != OS_NONE) {
+                EventLog.INSTANCE.debug("BLE_BASE_ONCE",
+                        "单次基线跳过（槽位占用 state=" + sOnceState[purpose] + "）|" + why);
+                return false;
+            }
             gen = ++sOnceGen[purpose];
             sOnceState[purpose] = OS_RUNNING;
             sOnceSpeed[purpose] = Double.NaN;

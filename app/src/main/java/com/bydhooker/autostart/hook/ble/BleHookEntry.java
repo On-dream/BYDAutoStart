@@ -98,6 +98,7 @@ public final class BleHookEntry {
                 + "|mgr=" + BleTargets.shortName(BleScanPolicyHook.mgrHitClass())
                 + "|rcv=" + BleTargets.shortName(BleScanPolicyHook.rcvHitClass())
                 + "|isAllowScan=" + (BleScanPolicyHook.allowScanHooked() ? 1 : 0)
+                + "|doze=" + (BleScanPolicyHook.dozeAnchorHooked() ? 1 : 0)
                 + "|anchor=" + (anchor ? 1 : 0)
                 + (forceAnchor ? "|force=1" : "");
         // loc 在前、fingerprint 在末尾：4.0.3 时 fingerprint 的字段名是 `sdk=`，被掩码
