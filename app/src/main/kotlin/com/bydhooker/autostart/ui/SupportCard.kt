@@ -10,6 +10,7 @@ import androidx.compose.ui.graphics.vector.path
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import android.widget.Toast
+import top.yukonga.miuix.kmp.basic.BasicComponentDefaults
 import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.icon.MiuixIcons
 import top.yukonga.miuix.kmp.icon.symbol.Update
@@ -42,9 +43,12 @@ private val icUpdate by lazy { MiuixIcons.Symbol.Update.toImageVector() }
  *     （翻开的书，**与 KernelSU 截图同一枚**）。
  *
  * **点击事件**（2026-11-10 用户拍板绑定）：
- *  ① 追踪更新 → [AppLinks.COOLAPK_URL]（酷安开发者主页，**装了酷安直投、没装走网页**：
+ *  ① 追踪更新 → 默认 [AppLinks.COOLAPK_URL]（酷安开发者主页，**装了酷安直投、没装走网页**：
  *     避免本机「酷安 + 浏览器」同时存在时弹系统「打开方式」选择器，
  *     同时保证未装酷安的用户仍能通过网页引导下载）；
+ *     **6.4.5 起**（`docs/146`）：打开模块时后台检查 GitHub 最新 release，若比当前版本新，
+ *     小字改为蓝字「有新版本 vX.Y.Z」，点击弹系统「打开方式」选择器让用户自行选择
+ *     浏览器 / 下载器下载最新 APK；无更新 / 未检测 / 检测失败 → 原行为不变；
  *  ② 支持开发 → 弹 `DonateDialog`（收款码 + 「前往支付宝」）；
  *  ③ 了解本APP → 打开 [GuidePage] 二级页（使用说明）。
  *  三个动作全部是普通 Intent / 纯 UI 状态，**不需要 root、不需要模块激活**。
@@ -52,11 +56,20 @@ private val icUpdate by lazy { MiuixIcons.Symbol.Update.toImageVector() }
 @Composable
 fun SupportCard() {
     val ctx = LocalContext.current
+    val updateVer = SettingsState.updateVersion
+    val hasUpdate = updateVer.isNotEmpty()
     BhCard {
         // ① 追踪更新 —— miuix 官方 `Update`（零新增依赖）。
         ArrowPreference(
             title = "追踪更新",
-            summary = "关注酷安",
+            summary = if (hasUpdate) "有新版本 v$updateVer" else "关注酷安",
+            // miuix 0.9.5-rc06：summaryColor 参数类型为 BasicComponentColors（走官方工厂
+            // + 主题语义 token，蓝色 = MiuixTheme.colorScheme.primary，与 AboutPage 应用名同色）。
+            summaryColor = if (hasUpdate) {
+                BasicComponentDefaults.summaryColor(color = MiuixTheme.colorScheme.primary)
+            } else {
+                BasicComponentDefaults.summaryColor()
+            },
             startAction = {
                 Icon(
                     imageVector = icUpdate,
@@ -66,16 +79,29 @@ fun SupportCard() {
                 )
             },
             onClick = {
-                // **装了酷安就直投，没装才走网页**（2026-11-10 用户拍板）。
-                // 装了 → 不会弹系统「打开方式」选择器（本机还装了 Via，不限定必弹）；
-                // 没装 → openUrl 内部跳过直投，交系统打开网页（酷安网页版会引导下载）。
-                val msg = AppLinks.openUrl(
-                    ctx,
-                    AppLinks.COOLAPK_URL,
-                    preferPackage = AppLinks.COOLAPK_PACKAGE,
-                )
-                if (msg.isNotEmpty()) {
-                    Toast.makeText(ctx, msg, Toast.LENGTH_SHORT).show()
+                if (hasUpdate) {
+                    // 6.4.6（docs/147）：有新版本 → 弹系统「打开方式」选择器，由用户自己选
+                    // 浏览器 / 下载器去下最新 release APK（不再直接用系统 DownloadManager）；
+                    // 没有 APK 资产则把 release 页面交给选择器。
+                    val url = SettingsState.updateApkUrl.ifEmpty {
+                        SettingsState.updatePageUrl.ifEmpty {
+                            com.bydhooker.autostart.data.UpdateChecker.RELEASES_PAGE
+                        }
+                    }
+                    val m = AppLinks.openUrlChooser(ctx, url)
+                    if (m.isNotEmpty()) Toast.makeText(ctx, m, Toast.LENGTH_SHORT).show()
+                } else {
+                    // **装了酷安就直投，没装才走网页**（2026-11-10 用户拍板）。
+                    // 装了 → 不会弹系统「打开方式」选择器（本机还装了 Via，不限定必弹）；
+                    // 没装 → openUrl 内部跳过直投，交系统打开网页（酷安网页版会引导下载）。
+                    val msg = AppLinks.openUrl(
+                        ctx,
+                        AppLinks.COOLAPK_URL,
+                        preferPackage = AppLinks.COOLAPK_PACKAGE,
+                    )
+                    if (msg.isNotEmpty()) {
+                        Toast.makeText(ctx, msg, Toast.LENGTH_SHORT).show()
+                    }
                 }
             },
         )

@@ -299,6 +299,18 @@ object SettingsState {
     // 2026-11-10：「支持开发」收款码弹窗（设置页 §支持卡第 2 行）。
     var showDonateDialog: Boolean by mutableStateOf(false)
 
+    // ---- 检查 GitHub 更新（6.4.5，docs/146）----
+    // 「追踪更新」卡小字：updateVersion 非空 → 蓝字「有新版本 vX.Y.Z」且点击下载；
+    // 空 = 未检测/无更新/检测失败 → 维持「关注酷安」+ 点击开酷安主页。
+    /** 检测到的新版本号（已去 `v`，如 `6.4.6`）；空 = 无更新。 */
+    var updateVersion: String by mutableStateOf("")
+    /** 新版本 APK 直链（GitHub release asset）；空 = 无 APK 资产，点击退回 release 页面。 */
+    var updateApkUrl: String by mutableStateOf("")
+    /** 新版本 release 页面 URL（无 APK 资产时的兜底）。 */
+    var updatePageUrl: String by mutableStateOf("")
+    /** 打开模块检测到新版本时的一次性弹窗可见性（6.4.7，docs/148）。 */
+    var showUpdateDialog: Boolean by mutableStateOf(false)
+
     // ---- 日志导出（2026-11-10 用户需求：合并两端日志 → 系统文件管理器选位置）----
     /**
      * 触发导出的入口，由 `SettingsActivity.onCreate` 注入（内部持有

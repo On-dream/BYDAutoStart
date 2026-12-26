@@ -151,6 +151,25 @@ object AppLinks {
         return "没有可用的浏览器"
     }
 
+    /**
+     * 用系统「打开方式」选择器打开 https 链接 —— **让用户自己选用什么下载**
+     * （6.4.6 用户要求；设置页「追踪更新」有新版时点击走这里）。
+     *
+     * 与 [openUrl] 的区别：不指定 preferredPackage、**也不强制走系统 DownloadManager**；
+     * 用 `Intent.createChooser` 强制弹选择器（即使系统设了默认浏览器也让用户选）。
+     * 目标 App 由系统按 `ACTION_VIEW` + `https` 匹配（浏览器 / 第三方下载器 / 系统下载器等）。
+     *
+     * @return 空串 = 已弹出选择器；非空 = 应弹 Toast 的提示文案。
+     */
+    fun openUrlChooser(ctx: Context, url: String, title: String = "选择下载方式"): String {
+        val app = ctx.applicationContext
+        val chooser = Intent.createChooser(viewIntent(url, null), title).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        if (tryStart(app, chooser)) return ""
+        return "没有可用的下载应用"
+    }
+
     /** 构造 `ACTION_VIEW`；`pkg` 非空时限定由该包处理。 */
     private fun viewIntent(url: String, pkg: String?): Intent =
         Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {

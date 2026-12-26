@@ -217,6 +217,8 @@ class SettingsActivity : ComponentActivity() {
         SettingsState.reloadBleHookState()
         // 6.2.4（方案 B）：回前台补一次钥匙材料检查（缺材料才联网，带冷却）
         com.bydhooker.autostart.ble.direct.BleMaterialSync.ensureAsync("回到前台")
+        // 6.4.5（docs/146）：打开模块时检查 GitHub 有无更新（后台线程；10 分钟缓存；失败静默）
+        com.bydhooker.autostart.data.UpdateChecker.checkAsync(applicationContext)
     }
 
     /**
@@ -676,6 +678,8 @@ class SettingsActivity : ComponentActivity() {
                 AuthDialog()
                 // 2026-11-10：设置页「支持开发」收款码弹窗。
                 DonateDialog()
+                // 2026-12-26（docs/148）：检测到新版本的一次性提醒弹窗（每个新版本只弹一次）。
+                UpdateAvailableDialog()
                 // 2026-11-25（docs/46）：BLE 选车弹窗。必须挂在这里 —— 它用 GlassDialog，
                 // 依赖 Scaffold 提供的 MiuixPopupHost，且 backdrop 不能进录制区。
                 BleDeviceDialog()

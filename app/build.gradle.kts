@@ -493,8 +493,13 @@ android {
         // 6.4.4（docs/145）：夜间 Doze 框架锚点——com.xiaomi.bluetooth 进程内 hook
         //  PowerManager.isDeviceIdleMode/isLightDeviceIdleMode，夜间且(夜间可用||会话)时返回 false；
         //  覆盖 OS4 o0#A()/OS3 R5#A() 混淆名导致的 isAllowScan 命名 hook 失效（docs/143/144）。
-        versionCode = 667
-        versionName = "6.4.4"
+        // 6.4.5（docs/146）：打开模块时检查 GitHub 最新 release；有新版时设置页「追踪更新」
+        //  小字变蓝字「有新版本 vX.Y.Z」，点击下载最新 APK（无更新照旧）。
+        // 6.4.6（docs/147）：点击不走系统 DownloadManager，改弹系统「打开方式」选择器让用户自选下载器/浏览器。
+        // 6.4.7（docs/148）：打开模块检测到新版本时弹一次性提醒 dialog（左蓝「更新」=选择器下载 / 右「忽略」）；
+        //  每个新 release 版本只弹一次（SP promptedVersion 记录）。
+        versionCode = 670
+        versionName = "6.4.7"
 
 
         // 体积（2026-11-23）：只保留 arm64-v8a。
