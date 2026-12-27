@@ -5,6 +5,7 @@ import com.bydhooker.autostart.bridge.ConfigStore
 import com.bydhooker.autostart.core.BleHitDetector
 import com.bydhooker.autostart.hook.ble.BleCarBt
 import com.bydhooker.autostart.hook.ble.BleStatusCache
+import com.bydhooker.autostart.hook.ble.LeaveExitFallback
 
 /**
  * **离开确认（LEAVE_CHECK）**共享业务状态机（6.1.33）。
@@ -69,6 +70,12 @@ class LeaveCheckFlow(private val host: Host) {
 
     private val trend = LeaveTrend()
 
+    /**
+     * 6.4.9（docs/150）：本轮离开确认窗口内已取得的连接态 RSSI 样本数。
+     * 0 = 拿不到连接态 → 回退广播态判定（见 [LeaveExitFallback]）。
+     */
+    @Volatile private var linkSamples = 0
+
     /** 未完成（还没确认离开 / 门禁还没判完）—— 断链时据此决定是否交云端兜底。 */
     val isUnfinished: Boolean get() = active && (!done || !gateDone)
 
@@ -80,12 +87,21 @@ class LeaveCheckFlow(private val host: Host) {
         deadline = 0L
         gateAt = 0L
         expired = false
+        linkSamples = 0
         trend.clear()
     }
 
     /** 连接态 RSSI 常驻滚动喂帧（任何活着的连接都喂，跌破 B 之前的帧是趋势证据）。 */
     fun recordRssi(at: Long, rssi: Int) {
         trend.record(at, rssi)
+        if (active) {
+            linkSamples++
+            // 6.4.9：拿到连接态 RSSI → 由 LEAVE_CHECK 判定，不再走广播回退
+            try {
+                LeaveExitFallback.onLinkRssi()
+            } catch (_: Throwable) {
+            }
+        }
     }
 
     fun clearTrend() {
@@ -107,6 +123,7 @@ class LeaveCheckFlow(private val host: Host) {
         gateAt = 0L
         cloudNotified = false
         expired = false
+        linkSamples = 0
         deadline = now + BridgeContract.BLE_WARM_WINDOW_MS
         return true
     }
@@ -123,6 +140,13 @@ class LeaveCheckFlow(private val host: Host) {
         if (deadline > 0L && now >= deadline) {
             deadline = 0L
             expired = true
+            // 6.4.9（docs/150）：整个窗口都没拿到连接态 RSSI → 回退广播态判定（连续 2 帧 < exit）
+            if (linkSamples == 0) {
+                try {
+                    LeaveExitFallback.onLeaveUnavailable("离开确认窗口内未取得连接态 RSSI")
+                } catch (_: Throwable) {
+                }
+            }
             host.log(
                 "离开确认窗口到（" + (BridgeContract.BLE_WARM_WINDOW_MS / 1000) +
                     "s 三条件未成立）→ 断开，不下发",
@@ -139,10 +163,19 @@ class LeaveCheckFlow(private val host: Host) {
 
     /** 会话关闭（探针 onClosed / DK 会话关闭）：结束本次离开确认状态（下次 begin 重新开始）。 */
     fun onSessionClosed() {
+        // 6.4.9（docs/150）：离开确认会话结束仍未取得连接态 RSSI → 回退广播态判定
+        // （窗口到期已在上方 tick 里处理过，expired 防重复）
+        if (active && !expired && linkSamples == 0) {
+            try {
+                LeaveExitFallback.onLeaveUnavailable("离开确认会话结束未取得连接态 RSSI")
+            } catch (_: Throwable) {
+            }
+        }
         active = false
         gateDone = false
         deadline = 0L
         expired = false
+        linkSamples = 0
     }
 
     private fun checkTrend(now: Long) {

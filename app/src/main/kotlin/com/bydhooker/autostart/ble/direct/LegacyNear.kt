@@ -312,7 +312,8 @@ object LegacyNear {
         }
         val p = connect(now, address, newLink, LegacyDirectProbe.Intent.LEAVE) ?: return false
         EventLog.info(TAG, "离开确认建连|addr=" + (address ?: "-") + cooldownNote(now))
-        return true
+        // 6.4.9（docs/150）：建链没发出去（phase=FAIL）要如实返回 false → 上层回退广播态判定
+        return p.phase == LegacyDirectProbe.Phase.LINKING
     }
 
     /** 6.1.30：离开落锁链入口（下电 → 等本地 powerGear=1 → 落锁 → 关窗；岛/回执在链内处理）。 */
@@ -336,6 +337,13 @@ object LegacyNear {
             if (p.isDead()) {
                 val fromLinkOnly = p.endedFromLinkOnly
                 if (!fromLinkOnly) remember(p)
+                // 6.4.9（docs/150）：会话没能拿到连接态 RSSI 就结束（建链失败/被回收）→ 离开确认回退广播判定
+                try {
+                    com.bydhooker.autostart.hook.ble.LeaveExitFallback.onLeaveUnavailable(
+                        "本地会话结束未取得连接态 RSSI（phase=" + p.phase + "）",
+                    )
+                } catch (_: Throwable) {
+                }
                 p.detach()
                 probe = null
                 EventLog.info(

@@ -143,10 +143,42 @@ public final class BleScanHook implements XposedInterface.Hooker {
         final boolean judge = BleConfig.INSTANCE.shouldJudge(screenOn);
         final int rssi = r.getRssi();
         final int enter = BleConfig.INSTANCE.enterFor(screenOn);
+        final int exit = BleConfig.INSTANCE.exitFor(enter);
         final long now = System.currentTimeMillis();
         final String addr = r.getDevice() == null ? null : r.getDevice().getAddress();
         BleHitDetector.Verdict v =
                 BleHitDetector.INSTANCE.onFrame(now, rssi, enter, judge);
+
+        // ★ 6.4.9（docs/150）：断帧 30 s 复位（gap）行为不变 —— 仍直接判离车落锁。
+        if (v.getReset()) {
+            LeaveExitFallback.cancel("断帧复位");
+            BleStatusCache.resetOnce(BleStatusCache.ONCE_UNLOCK, "离开/复位");
+            BleAutoLock.onLeftConfirmed("状态机判定已离开（断帧复位）");
+            return;
+        }
+
+        // ★ 6.4.9（docs/150）：单帧广播跌破 exit 不再直接落锁 —— 先建连拿连接态 RSSI 走 LEAVE_CHECK；
+        //   拿不到连接态 RSSI 时由 LeaveExitFallback 回退广播态判定（连续 2 帧 < exit）。
+        //   注意不能走「认出车就预热」：那样会建一条 WARM 会话，离开确认反而换不进去。
+        if (v.getLeft()) {
+            BleStatusCache.beginOnceNoWake(BleStatusCache.ONCE_LOCK, "首帧直接达标落锁阈值");
+            BleStatusCache.resetOnce(BleStatusCache.ONCE_UNLOCK, "离开/复位");
+            if (ConfigStore.INSTANCE.getBleAutoLock()) {
+                LeaveExitFallback.onExitFrame(now);
+                boolean started = false;
+                try {
+                    started = BleLocalExec.onLeaving(now, addr);
+                } catch (Throwable t) {
+                    BleEnv.warn("BLE_LEAVE_FALLBACK",
+                            "离开确认建连入口异常：" + t.getClass().getSimpleName());
+                }
+                if (!started) LeaveExitFallback.onLeaveUnavailable("离开确认建连未发起");
+            }
+            return;
+        }
+
+        // 6.4.9：非触发帧喂广播回退计数（连续 < exit 的帧数；≥ exit 清零）
+        LeaveExitFallback.onBroadcastFrame(now, rssi, exit);
 
         // ★ P2（docs/110 §4.1 / §15.4）：**认出车就通知一次预热**，不等阈值。
         //
@@ -169,6 +201,7 @@ public final class BleScanHook implements XposedInterface.Hooker {
         }
 
         if (v.getHit()) {
+            LeaveExitFallback.cancel("靠近命中");
             // 新一次靠近：清落锁基线槽；若本轮之前没预热过（首帧直接达标）此刻取一次解锁基线。
             BleStatusCache.resetOnce(BleStatusCache.ONCE_LOCK, "新命中");
             BleStatusCache.beginOnceNoWake(BleStatusCache.ONCE_UNLOCK, "首帧直接达标");
@@ -219,23 +252,8 @@ public final class BleScanHook implements XposedInterface.Hooker {
         // （`docs/110` §12：解锁不回落云端）。留着它等于每次走近都白花一次云端请求。
         // 云端只保留**落锁兜底**，那条链自己会 `wakeAndAwait` 取车况，不需要预热。
 
-        // 复位（gap 断帧 / 单帧 < exit）已由状态机自己记日志（BLE_GAP_RESET / BLE_DISARM），
-        // 这里不再重复打一行；但它是"人已离开"最直接的证据，立刻触发落锁（不等 18 s 计时）。
-        // 5.0.23（docs/79）：两条"人已离开"入口 ——
-        //   · left  = 跌破 exit（**不复位**，可重复发生；落锁被挡后仍能续判）
-        //   · reset = gap 30 s（唯一的状态复位）
-        // 二者都立刻触发落锁判定，不等 18 s 计时。
-        if (v.getLeft() || v.getReset()) {
-            if (v.getLeft()) {
-                // 首帧直接跌破 exit（此前没有 rssi<A 的预热帧）也要能取到落锁基线。
-                BleStatusCache.beginOnceNoWake(BleStatusCache.ONCE_LOCK, "首帧直接达标落锁阈值");
-            }
-            BleStatusCache.resetOnce(BleStatusCache.ONCE_UNLOCK, "离开/复位");
-            BleAutoLock.onLeftConfirmed(v.getReset()
-                    ? "状态机判定已离开（断帧复位）"
-                    : "状态机判定已离开");
-            return;
-        }
+        // 6.4.9（docs/150）：单帧 < exit 与断帧 30 s 复位已在上方处理（left → LEAVE_CHECK 确认；
+        // reset → 直接落锁不变），这里不再重复触发。
 
         // 仍在已解锁态 ⇒ 人还在附近，把 18 s 空闲计时间往后推。
         if (v.getState() == BleHitDetector.State.TRIGGERED) BleAutoLock.onFrameSeen();

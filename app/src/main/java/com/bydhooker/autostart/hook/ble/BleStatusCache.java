@@ -432,6 +432,18 @@ public final class BleStatusCache {
     private static final int[] sOncePg = new int[ONCE_SLOTS];
     private static final long[] sOnceTime = new long[ONCE_SLOTS];
 
+    /**
+     * 6.4.9（docs/150）：单次基线的**本地取帧完成时刻**（墙钟），用于 120 s 有效期。
+     * 用户拍板从本地时刻起算（不依赖车况 time 字段，抗车机时钟漂移）。
+     */
+    private static final long[] sOnceAt = new long[ONCE_SLOTS];
+
+    /**
+     * 6.4.9（docs/150）：单次基线有效期 **120 s**。超龄的 OS_HAVE 不得再用于车速/上电判定
+     * （12-27 14:26:21 的 speed=0/pg=3 被 14:33:47 复用 → 误判静止 → 整车下电 + 关窗）。
+     */
+    private static final long ONCE_TTL_MS = 120_000L;
+
     private static final ExecutorService ONCE = Executors.newSingleThreadExecutor(r -> {
         Thread t = new Thread(r, "BYDHK-BLE-ONCE");
         t.setDaemon(true);
@@ -444,6 +456,8 @@ public final class BleStatusCache {
      */
     public static boolean beginOnceNoWake(int purpose, String why) {
         if (purpose <= 0 || purpose >= ONCE_SLOTS) return false;
+        // 6.4.9（docs/150）：过期基线先清槽重取（已发起重取 → 直接返回 true）。
+        if (expireIfStale(purpose, why)) return true;
         final int gen;
         synchronized (ONCE_SYNC) {
             if (sOnceState[purpose] != OS_NONE) {
@@ -493,6 +507,7 @@ public final class BleStatusCache {
                                 sOnceSpeed[purpose] = f.getSpeedKmh();
                                 sOncePg[purpose] = f.getPowerGear() == null ? -1 : f.getPowerGear();
                                 sOnceTime[purpose] = f.getTimeSec();
+                                sOnceAt[purpose] = System.currentTimeMillis();
                                 sOnceState[purpose] = OS_HAVE;
                                 ONCE_SYNC.notifyAll();
                             }
@@ -535,6 +550,8 @@ public final class BleStatusCache {
      */
     public static int awaitOnceNoWake(int purpose, long maxWaitMs) {
         if (purpose <= 0 || purpose >= ONCE_SLOTS) return SPEED_UNKNOWN;
+        // 6.4.9（docs/150）：过期基线不得返回；清槽并重取（重取失败按 UNKNOWN）。
+        expireIfStale(purpose, "awaitOnceNoWake");
         markVerdict(Double.NaN, -1, 0L);
         long t0 = System.currentTimeMillis();
         synchronized (ONCE_SYNC) {
@@ -567,6 +584,8 @@ public final class BleStatusCache {
     /** 本轮是否已出结果（取到或失败，不再 running）。 */
     public static boolean onceReady(int purpose) {
         if (purpose <= 0 || purpose >= ONCE_SLOTS) return false;
+        // 6.4.9（docs/150）：过期基线视为未就绪，同时清槽重取（上层会继续等 ≤5 s）。
+        expireIfStale(purpose, "onceReady");
         synchronized (ONCE_SYNC) {
             int s = sOnceState[purpose];
             return s == OS_HAVE || s == OS_FAILED || s == OS_USED;
@@ -575,6 +594,7 @@ public final class BleStatusCache {
 
     public static boolean onceHas(int purpose) {
         if (purpose <= 0 || purpose >= ONCE_SLOTS) return false;
+        expireIfStale(purpose, "onceHas");
         synchronized (ONCE_SYNC) {
             return sOnceState[purpose] == OS_HAVE;
         }
@@ -583,21 +603,23 @@ public final class BleStatusCache {
     public static int oncePowerGear(int purpose) {
         if (purpose <= 0 || purpose >= ONCE_SLOTS) return -1;
         synchronized (ONCE_SYNC) {
-            return sOnceState[purpose] == OS_HAVE ? sOncePg[purpose] : -1;
+            return sOnceState[purpose] == OS_HAVE && !isStaleLocked(purpose) ? sOncePg[purpose] : -1;
         }
     }
 
     public static double onceSpeedKmh(int purpose) {
         if (purpose <= 0 || purpose >= ONCE_SLOTS) return Double.NaN;
         synchronized (ONCE_SYNC) {
-            return sOnceState[purpose] == OS_HAVE ? sOnceSpeed[purpose] : Double.NaN;
+            return sOnceState[purpose] == OS_HAVE && !isStaleLocked(purpose)
+                    ? sOnceSpeed[purpose] : Double.NaN;
         }
     }
 
     public static long onceTimeSec(int purpose) {
         if (purpose <= 0 || purpose >= ONCE_SLOTS) return 0L;
         synchronized (ONCE_SYNC) {
-            return sOnceState[purpose] == OS_HAVE ? sOnceTime[purpose] : 0L;
+            return sOnceState[purpose] == OS_HAVE && !isStaleLocked(purpose)
+                    ? sOnceTime[purpose] : 0L;
         }
     }
 
@@ -629,9 +651,39 @@ public final class BleStatusCache {
             sOnceSpeed[purpose] = Double.NaN;
             sOncePg[purpose] = -1;
             sOnceTime[purpose] = 0L;
+            sOnceAt[purpose] = 0L;
             ONCE_SYNC.notifyAll();
         }
         EventLog.INSTANCE.debug("BLE_BASE_ONCE", "单次基线清槽|" + why);
+    }
+
+    /** 6.4.9（docs/150）：OS_HAVE 是否已超过 120 s 有效期（调用方需持 ONCE_SYNC）。 */
+    private static boolean isStaleLocked(int purpose) {
+        final long at = sOnceAt[purpose];
+        return sOnceState[purpose] == OS_HAVE && at > 0L
+                && System.currentTimeMillis() - at > ONCE_TTL_MS;
+    }
+
+    /**
+     * 6.4.9（docs/150）：过期基线清槽并重取一次（不唤醒）。
+     * 120 s 有效期从**本地取帧完成时刻**起算；重取失败由上层按 SPEED_UNKNOWN（只锁不下电）。
+     */
+    private static boolean expireIfStale(int purpose, String why) {
+        if (purpose <= 0 || purpose >= ONCE_SLOTS) return false;
+        synchronized (ONCE_SYNC) {
+            if (!isStaleLocked(purpose)) return false;
+            sOnceGen[purpose]++;
+            sOnceState[purpose] = OS_NONE;
+            sOnceSpeed[purpose] = Double.NaN;
+            sOncePg[purpose] = -1;
+            sOnceTime[purpose] = 0L;
+            sOnceAt[purpose] = 0L;
+            ONCE_SYNC.notifyAll();
+        }
+        EventLog.INSTANCE.info("BLE_BASE_ONCE",
+                "单次基线超龄(>" + (ONCE_TTL_MS / 1000) + "s) → 清槽重取|" + why);
+        beginOnceNoWake(purpose, "超龄重取（" + why + "）");
+        return true;
     }
 
     /**

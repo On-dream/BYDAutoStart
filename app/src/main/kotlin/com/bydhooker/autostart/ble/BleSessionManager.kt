@@ -447,6 +447,15 @@ class BleSessionManager(
         lastNow = at
         if (state != State.LINKING) return
         setState(State.AUTHING)
+        // 6.4.9（docs/150）：离开确认不要求握手成功 —— 链路就绪即可取连接态 RSSI，立刻通知上层进入 LEAVE_CHECK；
+        // 握手在后台继续（成功则本地落锁帧可用，失败不影响 LEAVE_CHECK）。
+        if (holding && holdSource == Source.BLE_LEAVE) {
+            try {
+                onLeaveSessionReady?.invoke(at)
+            } catch (t: Throwable) {
+                log("离开确认会话就绪回调异常：" + t.javaClass.simpleName)
+            }
+        }
         beginAuth(at)
     }
 
@@ -671,6 +680,13 @@ class BleSessionManager(
         val at = lastNow
         if (!outcome.ok) {
             log("认证失败：${outcome.reason} ${outcome.detail}（${outcome.elapsedMs}ms）")
+            // 6.4.9（docs/150）：离开确认不要求握手成功 —— 认证失败不拆链，保持连接仅取连接态 RSSI
+            if (holding && holdSource == Source.BLE_LEAVE) {
+                log("离开确认握手失败（" + outcome.reason + "）→ 保持连接仅取连接态 RSSI（不影响 LEAVE_CHECK）")
+                auth = null
+                warmRetryAt = 0L
+                return
+            }
             // 6.3.12：为挂起动作做的重认证失败 → 动作作废并断链（不转 LINK_ONLY，对齐 legacy）
             if (reauthActive) {
                 reauthActive = false

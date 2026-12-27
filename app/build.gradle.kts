@@ -501,8 +501,12 @@ android {
         // 6.4.8（docs/149）：修复「离开确认 / 落锁门禁」在新一轮落锁判定前不清 ONCE_LOCK 槽 ——
         //  上一轮消费成 OS_USED 后（如云端兜底落锁），车速永远未知 → wantOff=false → 只锁不下电
         //  （12-27 13:33 自动熄火未触发）。新增 resetOnceIfConsumed 在三个落锁入口清 USED/FAILED。
-        versionCode = 671
-        versionName = "6.4.8"
+        // 6.4.9（docs/150）：① 单次基线加 120 s 有效期（从本地取帧完成时刻算；过期清槽重取，
+        //  重取失败按 UNKNOWN 只锁不下电）；② 单帧广播跌破 exit 不再直接落锁，改为建连取连接态
+        //  RSSI 走 LEAVE_CHECK（不要求握手成功）；拿不到连接态 RSSI → 回退广播态判定（连续 2 帧 < exit）；
+        //  断帧 30 s 复位行为不变。
+        versionCode = 672
+        versionName = "6.4.9"
 
 
         // 体积（2026-11-23）：只保留 arm64-v8a。

@@ -14,6 +14,7 @@ import com.bydhooker.autostart.hook.ble.BleCarBt
 import com.bydhooker.autostart.hook.ble.BleEnv
 import com.bydhooker.autostart.hook.ble.BleLocalExec
 import com.bydhooker.autostart.hook.ble.BleStatusCache
+import com.bydhooker.autostart.hook.ble.LeaveExitFallback
 import com.bydhooker.autostart.island.IslandEvent
 
 /**
@@ -462,7 +463,7 @@ object BleFlow {
             leaveCheckDk.begin(at, clearTrendOnBegin = true)
             EventLog.info(
                 TAG_FLOW,
-                "离开确认就绪（冷启动会话认证通过）→ LEAVE_CHECK（3 帧递减 + 跨度 ≥2s，窗口 " +
+                "离开确认就绪（链路就绪，不要求握手成功）→ LEAVE_CHECK（3 帧递减 + 跨度 ≥2s，窗口 " +
                     (BridgeContract.BLE_WARM_WINDOW_MS / 1000) + "s）",
             )
             needTick()
@@ -565,6 +566,11 @@ object BleFlow {
                 }
             }
             leaveCheckDk.onSessionClosed()
+            // 6.4.9（docs/150）：DK 离开确认会话结束仍未取得连接态 RSSI → 回退广播态判定（连续 2 帧 < exit）
+            try {
+                LeaveExitFallback.onLeaveUnavailable("DK 会话结束未取得连接态 RSSI（" + reason.text + "）")
+            } catch (_: Throwable) {
+            }
             doorDk.onSessionClosed(at, reason.text)
             dkCloseAt = 0L
         } catch (t: Throwable) {

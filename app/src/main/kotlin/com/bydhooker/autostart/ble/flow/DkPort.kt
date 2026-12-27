@@ -207,7 +207,8 @@ class DkPort(
      * 这里只做会话资格判定：已认证且链路就绪（等价 legacy `authOk && link.isReady`）。
      */
     override fun canBeginLeaveCheck(now: Long): Boolean = try {
-        mgr.isAuthenticated && mgr.isLinkReady
+        // 6.4.9（docs/150）：离开确认不要求握手成功 —— 链路就绪可读连接态 RSSI 即算可进入 LEAVE_CHECK
+        mgr.isLinkReady
     } catch (_: Throwable) {
         false
     }

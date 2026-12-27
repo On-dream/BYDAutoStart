@@ -12,6 +12,7 @@ import com.bydhooker.autostart.ble.flow.LeaveLockFlow
 import com.bydhooker.autostart.bridge.BridgeContract
 import com.bydhooker.autostart.bridge.ConfigStore
 import com.bydhooker.autostart.hook.ble.BleCarBt
+import com.bydhooker.autostart.hook.ble.LeaveExitFallback
 
 /**
  * legacy 族的**直连探针会话**（跑在模块 App 进程）。
@@ -590,6 +591,10 @@ class LegacyDirectProbe(
         subBaseAt = 0L
         subNextAt = 0L
         lastStateSig.clear()
+        // 6.4.9（docs/150）：连接态 RSSI 按会话清账（onClosed 用它判断本轮有没有拿到连接态）
+        lastLinkRssi = Int.MIN_VALUE
+        rssiRx = 0
+        lastRssiAt = 0L
         ctrlCmd = 0
         doorOpenCache = null
         doorRaw = -1
@@ -741,7 +746,9 @@ class LegacyDirectProbe(
                 }
             }
         }
-        if (retryAt > 0 && now >= retryAt && phase == Phase.AUTHING && link?.isReady == true) {
+        if (retryAt > 0 && now >= retryAt && link?.isReady == true
+            && (phase == Phase.AUTHING || (phase == Phase.LEAVE_CHECK && intent == Intent.LEAVE))
+        ) {
             retryAt = 0
             assembler = LegacyAssembler()
             authOutcome = null // 重试的结论要覆盖上一轮失败
@@ -761,7 +768,8 @@ class LegacyDirectProbe(
         // ★ 6.1.17：FSM 超时（版本/KA/口令应答超时）是在 tick 里判失败并写 outcome 的，
         //   以前只有 onNotify 才读 result() → 超时失败没人消费：不重试，干等 12s 重认证
         //   超时或 90s CONNECT_DEADLINE（12-15 17:09 实证）。现在超时同样走统一处理。
-        if (phase == Phase.AUTHING) {
+        // 6.4.9：离开确认不要求握手成功 —— LEAVE_CHECK 期间后台握手的结果也要消费（失败不拆链）
+        if (phase == Phase.AUTHING || (phase == Phase.LEAVE_CHECK && fsm != null && !authOk)) {
             val o = fsm?.result()
             if (o != null) handleAuthOutcome(o, now)
         }
@@ -1201,7 +1209,16 @@ class LegacyDirectProbe(
      * 让调用方等下一帧广播再来一次比在这里排队更干净。
      */
     fun beginLeaveCheck(now: Long): Boolean {
-        if (!authOk || link?.isReady != true) return false
+        // 6.4.9（docs/150）：离开确认只需要「链路就绪、能取连接态 RSSI」，**不再要求握手成功**。
+        // 还在建链（LINKING）的 WARM/LEAVE 会话：只把 intent 改成 LEAVE，onReady 时直接进 LEAVE_CHECK。
+        if (link?.isReady != true) {
+            if (phase == Phase.LINKING && (intent == Intent.WARM || intent == Intent.LEAVE)) {
+                intent = Intent.LEAVE
+                log("离开确认待链路就绪（不要求握手）")
+                return true
+            }
+            return false
+        }
         return when (phase) {
             // ★ 6.1.11（用户口径）：UNLOCKED / ACTING 在**解锁指令真下发过**时也接
             //   （unlockDispatched）—— 人在门窗口/回执等待里走开，2 秒锁。
@@ -1215,8 +1232,15 @@ class LegacyDirectProbe(
                 false
             }
 
-            Phase.WARMING, Phase.READY -> {
+            // 6.4.9：WARMING/READY/正在握手/仅取 RSSI 的会话均可直接切 LEAVE_CHECK（连接态已有）
+            Phase.WARMING, Phase.READY, Phase.AUTHING, Phase.LINK_ONLY -> {
                 enterLeaveCheck(now)
+                true
+            }
+
+            Phase.LINKING -> {
+                intent = Intent.LEAVE
+                log("离开确认待链路就绪（不要求握手）")
                 true
             }
 
@@ -1345,6 +1369,12 @@ class LegacyDirectProbe(
         setPhase(Phase.AUTHING)
         log("链路就绪 → legacy 握手开始（uid11=${mask(c.phone)} pwd=${currentPwd.length} 字符 来源=${currentPwdFrom}）")
         startFsm(at)
+        // 6.4.9（docs/150）：离开确认不要求握手成功 —— 链路就绪即可取连接态 RSSI，立即进入 LEAVE_CHECK；
+        // 握手在后台继续跑（成功则本地落锁帧可用，失败不影响 LEAVE_CHECK）。
+        if (intent == Intent.LEAVE) {
+            log("离开确认不需要握手成功：链路就绪即进入 LEAVE_CHECK 取连接态 RSSI")
+            enterLeaveCheck(at)
+        }
     }
 
     /** 起（或重起）一轮握手 FSM。重试在同一连接上进行 —— 17:15 实测车机 keep 链路 20s，
@@ -1400,13 +1430,19 @@ class LegacyDirectProbe(
                 }
 
                 Intent.LEAVE -> {
-                    // 6.1.33：新会话离开确认（清趋势缓冲，同旧探针 rssiRing.clear）；状态/窗口在共享控制器。
-                    leaveCheck.begin(at, clearTrendOnBegin = true)
-                    setPhase(Phase.LEAVE_CHECK)
-                    log(
-                        "离开确认就绪 → LEAVE_CHECK（3 帧递减 + 跨度 ≥2s，窗口 " +
-                            (BridgeContract.BLE_WARM_WINDOW_MS / 1000) + "s）",
-                    )
+                    if (phase == Phase.LEAVE_CHECK) {
+                        // 6.4.9（docs/150）：onReady 已直接进入 LEAVE_CHECK —— 后台握手通过，
+                        // 不能 clearTrendOnBegin（会清掉已收集的连接态 RSSI 趋势证据）。
+                        log("离开确认期间握手通过（后台，不影响 LEAVE_CHECK）")
+                    } else {
+                        // 6.1.33：新会话离开确认（清趋势缓冲，同旧探针 rssiRing.clear）；状态/窗口在共享控制器。
+                        leaveCheck.begin(at, clearTrendOnBegin = true)
+                        setPhase(Phase.LEAVE_CHECK)
+                        log(
+                            "离开确认就绪 → LEAVE_CHECK（3 帧递减 + 跨度 ≥2s，窗口 " +
+                                (BridgeContract.BLE_WARM_WINDOW_MS / 1000) + "s）",
+                        )
+                    }
                 }
 
                 Intent.COMMAND -> setPhase(Phase.READY)
@@ -1430,6 +1466,19 @@ class LegacyDirectProbe(
             // 控车要抢时间，订阅是给后续判据/落锁用的，晚 100ms 无影响。
             startStateSub(at)
         } else {
+            // ★ 6.4.9（docs/150）：离开确认不以握手为前置 —— 握手失败只在后台重试，不拆链、不改相位。
+            if (intent == Intent.LEAVE) {
+                retries++
+                if (retries <= 2 && link?.isReady == true) {
+                    retryAt = at + 1_500L
+                    log("离开确认握手失败（第 $retries 次）→ 1.5s 后同连接重试（不影响 LEAVE_CHECK）")
+                } else {
+                    fsm = null
+                    retryAt = 0
+                    log("离开确认握手重试用尽 → 保持连接仅取连接态 RSSI（不影响 LEAVE_CHECK）")
+                }
+                return
+            }
             // ★ 6.3.7（用户拍板）：**预热握手失败** → 不重试、不断链、不进冷却，
             //   保持 GATT 仅取连接态 RSSI（LINK_ONLY 60 s）；命中改走云端解锁。
             //   仅纯预热（无挂起控车、未下发过解锁）才降级；会话过期重认证失败仍按失败收尾。
@@ -1491,7 +1540,8 @@ class LegacyDirectProbe(
                 onStateFrame(pType, payload, at)
             }
             val f = fsm
-            if (phase == Phase.AUTHING && f != null) {
+            // 6.4.9（docs/150）：LEAVE_CHECK 期间后台握手照常收帧（不要求成功，失败不拆链）
+            if (f != null && !authOk && (phase == Phase.AUTHING || phase == Phase.LEAVE_CHECK)) {
                 f.onPayload(payload, at)
                 val o = f.result()
                 if (o != null) handleAuthOutcome(o, at)
@@ -1612,6 +1662,13 @@ class LegacyDirectProbe(
         // 6.1.30：落锁链尚未发出落锁帧就断链 → 记下待补锁标记再清链状态（下面走云端兜底）
         val chainWaitingLock = leaveLock.onSessionClosed(at)
         leaveLockAckSink = null
+        // 6.4.9（docs/150）：离开确认会话彻底关闭仍未拿到连接态 RSSI → 回退广播态判定（连续 2 帧 < exit）
+        if (intent == Intent.LEAVE && lastLinkRssi == Int.MIN_VALUE) {
+            try {
+                LeaveExitFallback.onLeaveUnavailable("离开确认会话结束未取得连接态 RSSI（" + reason.text + "）")
+            } catch (_: Throwable) {
+            }
+        }
         // `docs/110` §5.3：判 B 的过程中链路断开 ⇒ 视为已离开（但仍要过其他保护判据），
         // 由上层走**云端落锁 + 复核** —— 本地已经没有链路，发不出帧。
         //
