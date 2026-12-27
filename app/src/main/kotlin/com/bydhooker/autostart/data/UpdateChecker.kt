@@ -74,12 +74,19 @@ object UpdateChecker {
                 // ① 10 分钟内直接回填缓存，不联网
                 if (last > 0L && now >= last && now - last < TTL_MS) {
                     val cachedVer = sp.getString(K_VER, "").orEmpty()
-                    apply(
-                        cachedVer,
-                        sp.getString(K_APK, "").orEmpty(),
-                        sp.getString(K_PAGE, "").orEmpty(),
-                    )
-                    maybePrompt(app, cachedVer)
+                    // 6.4.11：缓存命中也必须和当前安装版本比较一次。否则用户升级到缓存里那个
+                    // 「新版本」后（如刚装上 6.4.10，而缓存还是升级前查到的 v6.4.10），10 分钟 TTL
+                    // 内仍会把旧结果回填成「有新版本」，表现为已是最新却一直提示更新。
+                    if (isNewer(cachedVer, BuildConfig.VERSION_NAME)) {
+                        apply(
+                            cachedVer,
+                            sp.getString(K_APK, "").orEmpty(),
+                            sp.getString(K_PAGE, "").orEmpty(),
+                        )
+                        maybePrompt(app, cachedVer)
+                    } else {
+                        apply("", "", "")
+                    }
                     return@Thread
                 }
 

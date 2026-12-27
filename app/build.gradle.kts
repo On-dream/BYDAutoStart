@@ -505,8 +505,8 @@ android {
         //  重取失败按 UNKNOWN 只锁不下电）；② 单帧广播跌破 exit 不再直接落锁，改为建连取连接态
         //  RSSI 走 LEAVE_CHECK（不要求握手成功）；拿不到连接态 RSSI → 回退广播态判定（连续 2 帧 < exit）；
         //  断帧 30 s 复位行为不变。
-        versionCode = 673
-        versionName = "6.4.10"
+        versionCode = 674
+        versionName = "6.4.11"
 
 
         // 体积（2026-11-23）：只保留 arm64-v8a。
