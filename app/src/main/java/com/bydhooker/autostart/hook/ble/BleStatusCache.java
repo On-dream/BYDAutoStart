@@ -634,6 +634,23 @@ public final class BleStatusCache {
         EventLog.INSTANCE.debug("BLE_BASE_ONCE", "单次基线清槽|" + why);
     }
 
+    /**
+     * 新一轮落锁判定开始：仅在槽位已被上一轮**消费**（OS_USED）或上一轮**失败**（OS_FAILED）时清槽，
+     * 保留本轮刚预取到 / 正在取（OS_HAVE / OS_RUNNING）的基线。
+     *
+     * 6.4.8（docs/149）：云端兜底落锁把 ONCE_LOCK 消费成 OS_USED 后，只要长时间没有新的
+     * BLE_HIT/靠近，`beginOnceNoWake` 就会一直因「槽位占用 state=4」被跳过 → 车速永远未知
+     * → 落锁门禁 `wantOff=false` → 只落锁不下电（12-27 13:33 自动熄火未触发）。
+     */
+    public static void resetOnceIfConsumed(int purpose, String why) {
+        if (purpose <= 0 || purpose >= ONCE_SLOTS) return;
+        synchronized (ONCE_SYNC) {
+            final int st = sOnceState[purpose];
+            if (st != OS_USED && st != OS_FAILED) return;
+        }
+        resetOnce(purpose, why);
+    }
+
     public static void resetAllOnce(String why) {
         resetOnce(ONCE_UNLOCK, why);
         resetOnce(ONCE_LOCK, why);

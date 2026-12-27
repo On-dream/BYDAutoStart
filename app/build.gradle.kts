@@ -498,8 +498,11 @@ android {
         // 6.4.6（docs/147）：点击不走系统 DownloadManager，改弹系统「打开方式」选择器让用户自选下载器/浏览器。
         // 6.4.7（docs/148）：打开模块检测到新版本时弹一次性提醒 dialog（左蓝「更新」=选择器下载 / 右「忽略」）；
         //  每个新 release 版本只弹一次（SP promptedVersion 记录）。
-        versionCode = 670
-        versionName = "6.4.7"
+        // 6.4.8（docs/149）：修复「离开确认 / 落锁门禁」在新一轮落锁判定前不清 ONCE_LOCK 槽 ——
+        //  上一轮消费成 OS_USED 后（如云端兜底落锁），车速永远未知 → wantOff=false → 只锁不下电
+        //  （12-27 13:33 自动熄火未触发）。新增 resetOnceIfConsumed 在三个落锁入口清 USED/FAILED。
+        versionCode = 671
+        versionName = "6.4.8"
 
 
         // 体积（2026-11-23）：只保留 arm64-v8a。

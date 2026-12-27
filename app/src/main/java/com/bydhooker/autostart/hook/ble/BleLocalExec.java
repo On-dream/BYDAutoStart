@@ -1007,6 +1007,9 @@ public final class BleLocalExec {
     /** 落锁车速门禁：等「不唤醒单次基线」（≤5s），用一次即失效；失败/超时 → UNKNOWN。 */
     private static int lockSpeedVerdict(
             final com.bydhooker.autostart.model.Credential cred, final String why) {
+        // 6.4.8（docs/149）：云端兜底落锁同样是一轮新的判定 —— 上一轮消费/失败留下的
+        // OS_USED/OS_FAILED 槽位先清掉（保留本轮刚预取/在取的基线）。
+        BleStatusCache.resetOnceIfConsumed(BleStatusCache.ONCE_LOCK, why + "·新起");
         BleStatusCache.beginOnceNoWake(BleStatusCache.ONCE_LOCK, why);
         int v = BleStatusCache.awaitOnceNoWake(
                 BleStatusCache.ONCE_LOCK, BridgeContract.BLE_BASELINE_FETCH_TIMEOUT_MS);
@@ -1112,6 +1115,7 @@ public final class BleLocalExec {
                 BleAutoLock.onLockBlocked();
                 return;
             }
+            BleStatusCache.resetOnceIfConsumed(BleStatusCache.ONCE_LOCK, "落锁前（下电关闭档）·新起");
             BleStatusCache.beginOnceNoWake(BleStatusCache.ONCE_LOCK, "落锁前（下电关闭档，恒校验车速）");
             final int speedVerdict = BleStatusCache.awaitOnceNoWake(
                     BleStatusCache.ONCE_LOCK, BridgeContract.BLE_BASELINE_FETCH_TIMEOUT_MS);

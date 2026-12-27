@@ -181,7 +181,10 @@ class LeaveCheckFlow(private val host: Host) {
             return
         }
         // 档位判据删除（6.1.27）；落锁门禁改为车速/上电状态，取 LOCK 单次基线（不唤醒）。
+        // 6.4.8（docs/149）：本次离开确认是新的一轮落锁判定 —— 先清掉上一轮留下的
+        // OS_USED/OS_FAILED 槽位，否则 beginOnceNoWake 直接跳过 → 车速未知 → 只锁不下电。
         try {
+            BleStatusCache.resetOnceIfConsumed(BleStatusCache.ONCE_LOCK, "离开确认新起")
             BleStatusCache.beginOnceNoWake(BleStatusCache.ONCE_LOCK, "离开确认")
         } catch (_: Throwable) {
         }

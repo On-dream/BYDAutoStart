@@ -133,6 +133,9 @@ object BleGates {
 
     /** 落锁闸门（可能阻塞等单次基线；调用方需在非扫描线程）。 */
     fun lock(now: Long, port: FamilyPort, why: String): LockResult {
+        // 6.4.8（docs/149）：新一轮落锁判定开始 —— 上一轮消费/失败留下的槽位先清掉，
+        // 否则 beginOnceNoWake 被「槽位占用 state=4」跳过 → 车速未知 → 只锁不下电。
+        BleStatusCache.resetOnceIfConsumed(BleStatusCache.ONCE_LOCK, "落锁门禁新起")
         val powerCfg = ConfigStore.bleAutoLockPowerOff
         val btOn = try {
             BleCarBt.connected()
