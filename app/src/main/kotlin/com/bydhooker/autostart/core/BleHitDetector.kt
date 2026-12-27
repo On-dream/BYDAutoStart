@@ -134,7 +134,7 @@ object BleHitDetector {
     /**
      * 最近一帧 `rssi >= enter` 的时刻（`docs/79 §3.3`）。
      *
-     * 【用途】落锁下电的 5 s 观察窗里，判"人回来了没有"：窗口内只要出现过这么一帧，
+     * 【用途】落锁下电的 30 s 观察窗里，判"人回来了没有"：窗口内只要出现过这么一帧，
      * 执行层就放弃本次落锁/下电。**不能靠状态机状态**判断——5.0.23 起 exit 不复位，
      * 抑制态一直是 TRIGGERED，`rssi >= enter` 不会再触发"命中"。
      * 所以这里要在**所有分支之前**记账（含 `rssi >= exit` 的提前 return）。
@@ -203,7 +203,7 @@ object BleHitDetector {
 
     /**
      * 最近一帧 `rssi >= enter` 的时刻（0 = 还没出现过）。
-     * 落锁下电的 5 s 观察窗用它判"人回来了没有"（`docs/79 §3.3`）。
+     * 落锁下电的 30 s 观察窗用它判"人回来了没有"（`docs/79 §3.3`）。
      */
     @Synchronized
     fun lastStrongFrameTs(): Long = lastStrongTs

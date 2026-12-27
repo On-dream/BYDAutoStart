@@ -664,7 +664,7 @@ public final class BleLocalExec {
     /**
      * **云端落锁兜底**（`docs/110` §5.2 / §15.4 P5）—— 本地链路已经没了、发不出帧时用。
      *
-     * 走的是同一条实车验证过的 [runLockFlow]（车速门禁 + 5 s 观察窗 + 复核），
+     * 走的是同一条实车验证过的 [runLockFlow]（车速门禁 + 30 s 观察窗 + 复核），
      * **不重写一份判据**。同进程静态调用，不需要跨进程。
      *
      * 与 [onLeaveCar] 的差别只有一处：不经过 `BleDirect.onLeave`。
@@ -988,18 +988,17 @@ public final class BleLocalExec {
      * **落锁下电观察窗**（5.0.23，`docs/79 §3.3`）—— 「落锁下电」打开、且车机蓝牙仍连接时走这里。
      *
      * 【用户口径（2026-12-07）】
-     *  · 计 5 s；窗口开启**同时**打唤醒取车况（把等待变成有用延迟）；
-     *  · 5 s 内 BT 断开 ⇒ 用取到的车况当判据（不直接下发）；
-     *  · 5 s 到点仍连接 ⇒ 撤销本次，保持已解锁；
-     *  · 窗口内**可以看 RSSI**：出现 `rssi ≥ enter` 的帧（人回到车边）⇒ 放弃本次；
-     *  · 5 s 到点车况还没回 ⇒ 继续等到 12 s（`WAKE_AWAIT_MS`）上限，仍无 ⇒ 按"未知"走。
+     *  · 计 30 s（6.4.10 起；原 5 s），窗口内每 1 s 轮询一次车机蓝牙状态与强帧；
+     *  · 30 s 内看到 BT 断开 ⇒ 跳出窗口，按单次基线车况判（不直接下发）；
+     *  · 30 s 到点仍连接 ⇒ 撤销本次，保持已解锁；
+     *  · 窗口内**可以看 RSSI**：出现 `rssi ≥ enter` 的帧（人回到车边）⇒ 放弃本次。
      *
      * 【为什么"取不到车况就按未知"】用户拍板：未知 = 落锁但不下发 `CLOSEAIR`
      * （`docs/67 U4` 同向）。实测取帧失败率很高（12-07 那天 16 次失败 / 15 次 `time=0`），
      * 所以"锁了没下电"会常见 —— 通知链路已用 `FK_POWER_SKIPPED` 如实告知，不谎报。
      *
      * 【为什么要把唤醒丢到独立线程】窗口期间要同时盯两件事（BT 状态、强帧），
-     * 而 `wakeAndAwait` 是阻塞的（最长 12 s）。分开后窗口循环只需每 300 ms 读两个 volatile。
+     * 而 `wakeAndAwait` 是阻塞的（最长 12 s）。分开后窗口循环只需每 1 s 读两个 volatile。
      *
      * @return `SPEED_STILL` / `SPEED_MOVING` / `SPEED_UNKNOWN`，或
      *         {@link #WINDOW_ABORT_ENTER} / {@link #WINDOW_ABORT_CONNECTED}
@@ -1025,7 +1024,7 @@ public final class BleLocalExec {
         final long t0 = System.currentTimeMillis();
         final long tWin = t0 + BridgeContract.BLE_CARBT_WINDOW_MS;
         EventLog.INSTANCE.info("BLE_CARBT_WINDOW",
-                "车机蓝牙仍连接（" + BleCarBt.configuredMac() + "）→ 起 5 s 观察窗（不唤醒基线）");
+                "车机蓝牙仍连接（" + BleCarBt.configuredMac() + "）→ 起 30 s 观察窗（每 1 s 轮询，不唤醒基线）");
         boolean btGone = false;
         while (System.currentTimeMillis() < tWin) {
             if (strongFrameSince(t0)) return WINDOW_ABORT_ENTER;
@@ -1034,7 +1033,7 @@ public final class BleLocalExec {
                 break;
             }
             try {
-                Thread.sleep(300L);
+                Thread.sleep(1000L);
             } catch (InterruptedException e) {
                 break;
             }
@@ -1097,7 +1096,7 @@ public final class BleLocalExec {
         //
         // 【两档行为不同，因为风险不对称】
         //   · 落锁下电**关**：车机仍通电时锁门没有任何收益（人可能还在车里），直接不锁；
-        //   · 落锁下电**开**：给了 5 s 观察窗 —— 窗口内 BT 断开才继续，且仍要用车况判，
+        //   · 落锁下电**开**：给了 30 s 观察窗 —— 窗口内 BT 断开才继续，且仍要用车况判，
         //     不直接下发（用户 2026-12-07 修订口径）。
         // 【为什么先于车速校验】BT 已连 ⇒ 车机在通电，这一趟要么不锁、要么要窗口，
         // 12 s 唤醒要么白等、要么正好塞进窗口里并行做（省掉串行等待）。
@@ -1158,13 +1157,13 @@ public final class BleLocalExec {
                 final int w = carBtWindow(cred);
                 if (w == WINDOW_ABORT_ENTER) {
                     EventLog.INSTANCE.info("BLE_CARBT_WINDOW",
-                            "5 s 观察窗内出现 rssi ≥ enter 的帧（人回到车边）→ 放弃本次落锁/下电|" + why);
+                            "30 s 观察窗内出现 rssi ≥ enter 的帧（人回到车边）→ 放弃本次落锁/下电|" + why);
                     BleAutoLock.onLockBlocked();
                     return;
                 }
                 if (w == WINDOW_ABORT_CONNECTED) {
                     EventLog.INSTANCE.warn("BLE_CARBT_WINDOW",
-                            "5 s 观察窗结束车机蓝牙仍连接 → 放弃本次落锁/下电，保持已解锁|" + why);
+                            "30 s 观察窗结束车机蓝牙仍连接 → 放弃本次落锁/下电，保持已解锁|" + why);
                     BleAutoLock.onLockBlocked();
                     return;
                 }
