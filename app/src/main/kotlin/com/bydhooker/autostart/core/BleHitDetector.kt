@@ -52,29 +52,31 @@ object BleHitDetector {
     private const val GAP_RESET_MS = 30_000L
 
     /**
-     * 离开确认帧数：连续这么多帧跌破退出阈值才算真走远。
-     *
-     * **4.7.2 起默认 1**（用户 2026-12-01 拍板）。原来是 2，改的理由是实测帧太稀：
-     * 17:21 那次走远，-77 → -93 中间隔了 **19 s**，人走出蓝牙范围前"连续两帧"经常
-     * 根本攒不满，`BLE_DISARM` 这条路径形同虚设，最后只能等 20 s 断帧兜底。
-     *
-     * 【代价，已知并接受】单帧跌破就复位，车边转身/人体遮挡（实测遮挡能到 -84）
-     * 会更容易被判成"离开"：复位后下一帧强信号会重新命中（多发一条解锁，30 s 限频会挡一次），
-     * 同时也会更早触发离车落锁。搭配建议：落锁阈值别贴太近解锁阈值（-85 左右合适）。
-     *
-     * 【2026-12-07：开「落锁下电」时收紧到 [EXIT_FRAMES_POWER_OFF] 帧 + [EXIT_MIN_MS_POWER_OFF]】
-     * 见 `docs/72`：车友在红绿灯被"锁一下、解一下"反复锁车，根因之一就是单帧 `-81`（前两帧
-     * -67/-72，2 s 后回 -57）被当成离开。开了落锁下电时误判的代价最大（车被下电、人还在车里），
-     * 所以这一档额外要求"至少两帧、跨度至少 3 s"。关着落锁下电时保持原行为不变 ——
-     * 那条链只多锁一次车，收紧反而会漏锁。
+     * 6.4.13（docs/154，用户拍板）：**关闭「离车自动落锁」时**，出口二跌破 exit 置 IDLE 要
+     * 「连续 ≥2 帧 `< exit` 且首帧到判离开跨度 ≥2 s」。打开档维持单帧即 IDLE（冷却由落锁链
+     * `onLocked()` 负责）。
      */
-    private const val EXIT_FRAMES_DEFAULT = 1
+    private const val EXIT_FRAMES_AUTOLOCK_OFF = 2
+    private const val EXIT_MIN_MS_AUTOLOCK_OFF = 2_000L
 
-    /** 落锁下电开启时的离开确认帧数（2026-12-07）。 */
-    private const val EXIT_FRAMES_POWER_OFF = 2
-
-    /** 落锁下电开启时，从第一帧跌破 exit 到判离开的最小跨度（2026-12-07）。 */
-    private const val EXIT_MIN_MS_POWER_OFF = 3_000L
+    /*
+     * 跌破 exit 判离开：**打开「离车自动落锁」时 4.7.2 起单帧即算**（用户 2026-12-01 拍板，
+     * 原因见下）；**关闭时 6.4.13（docs/154）起要求连续 ≥2 帧 `< exit` 且首帧到判离开跨度
+     * ≥2 s**（`EXIT_FRAMES_AUTOLOCK_OFF` / `EXIT_MIN_MS_AUTOLOCK_OFF`）。
+     * 单帧的原因：实测帧太稀，17:21 那次走远 -77 → -93 中间隔了 **19 s**，人走出蓝牙范围前
+     * "连续两帧"经常根本攒不满，`BLE_DISARM` 这条路径形同虚设，最后只能等断帧兜底。
+     *
+     * 【代价，已知并接受】车边转身/人体遮挡（实测遮挡能到 -84）一帧就可能被判成"离开"：
+     * 复位后下一帧强信号会重新命中（6.4.12 起关闭「离车自动落锁」时两个复位出口会补打
+     * `lastHitTs=now` 的 30 s 冷却，见 docs/153；打开时由落锁链 `onLocked()` 打点）。
+     * 搭配建议：落锁阈值别贴太近解锁阈值（-85 左右合适）。
+     *
+     * 【历史沿革，勿照旧注释误判】5.0.21（docs/72/73）确曾加过「开落锁下电时 exit 收紧到
+     * ≥2 帧且跨度 ≥3 s」；6.1.27（docs/111 §34 用户拍板「状态机纯信号驱动、跌破 exit 回弹
+     * 允许重复解锁」）把 `onFrame` 改回单帧 `< exit` 即 IDLE，收紧判据随之从调用处删除，
+     * 常量与 `exitStrict()` 仅残留为死代码。6.4.12 清理这些死代码，未恢复收紧；
+     * 6.4.13 按新口径对**关闭档**收紧为 ≥2 帧且 ≥2 s（与 5.0.21 的「打开档+开落锁下电」不同）。
+     */
 
     enum class State { IDLE, TRIGGERED }
 
@@ -221,18 +223,16 @@ object BleHitDetector {
     }
 
     /**
-     * 离开确认要多严：开「落锁下电」时 2 帧 + ≥3 s，其余情况 1 帧即算。
+     * 「离车自动落锁」是否已开（BLE 总开关 + 落锁开关）。
      *
-     * 为什么跟着「落锁下电」而不是跟着「离车落锁」：误判的代价不对称 ——
-     * 只落锁时人还在车里，最多被锁一下（30 s 后又能解）；一旦连带 `CLOSEAIR`，
-     * 整车下电、空调断、人被锁在黑车里等。所以只在有下电的那一档收紧。
-     *
-     * 要求 `bleEnabled && bleAutoLock && bleAutoLockPowerOff` 三者同时成立：
-     * 落锁关着时"落锁下电"只是个仍在 prefs 里的残留值（UI 已置灰），不该影响状态机。
+     * 6.4.12（docs/153）：落锁关闭时没有落锁链，也就不会走 `onLocked()` 去打 `lastHitTs=now` 冷却；
+     * 两个复位出口（断帧复位 / 跌破 exit）在关闭档由 [onFrame] 自己补打一次，
+     * 否则复位后第一帧强信号就能立刻再命中解锁（关闭档"锁车后又 BLE 解锁"的成因之一）。
+     * 打开档维持原样：冷却由落锁链的 `onLocked()` 负责。
      */
-    private fun exitStrict(): Boolean {
+    private fun autoLockOn(): Boolean {
         return try {
-            ConfigStore.bleEnabled && ConfigStore.bleAutoLock && ConfigStore.bleAutoLockPowerOff
+            ConfigStore.bleEnabled && ConfigStore.bleAutoLock
         } catch (_: Throwable) {
             false
         }
@@ -358,11 +358,15 @@ object BleHitDetector {
             reset = true
             exitFrames = 0
             exitFirstTs = 0L
+            // 6.4.12（docs/153）：落锁关闭档没有落锁链的 onLocked() 打冷却，复位时这里补一次
+            // lastHitTs=now（30 s 限频）；打开档维持原样，由落锁链负责。
+            val cool = !autoLockOn()
+            if (cool) lastHitTs = now
             log("BLE_GAP_RESET", "断帧 " + (gap / 1000) + " s > " + (GAP_RESET_MS / 1000)
-                + " s ⇒ 判离开，复位待机")
+                + " s ⇒ 判离开，复位待机" + (if (cool) "（落锁关 → 打 30 s 冷却）" else ""))
         }
 
-        // ---- ② 出口二：跌破 exit（4.7.2 起单帧即算；滞回带的另一半）----
+        // ---- ② 出口二：跌破 exit（打开档 4.7.2 起单帧即算；关闭档 6.4.13 起 ≥2 帧且跨度 ≥2 s）----
         //
         // 与 `judge` 无关：息屏不判"进入"的时候，离开判定照做 —— 它只会让状态更容易
         // 复位、绝不会误解锁，还顺手修掉"息屏走远、回来仍停在已触发"的老问题。
@@ -374,7 +378,8 @@ object BleHitDetector {
                 return Verdict(false, state, reset, false)
             }
 
-            // ★ 6.1.27：状态机只由信号驱动 —— 单帧跌破 exit 即 IDLE + 离开边沿。
+            // ★ 6.1.27：状态机只由信号驱动 —— 跌破 exit 即判离开（打开档单帧即 IDLE；
+            //   关闭档 6.4.13 起 ≥2 帧且跨度 ≥2 s）。
             //   解锁后 30 s 安静期内不把跌破 exit 当离开证据（防刚解锁掏兜/转身误锁）；
             //   断帧 gap 30 s 仍照常复位（上面的出口一，不受安静期拦）。
             val quietRemain = quietRemainMs(now)
@@ -387,12 +392,32 @@ object BleHitDetector {
                 return Verdict(false, state, reset, false)
             }
 
+            // 6.4.13（docs/153/154）：关闭档要求连续 ≥2 帧 < exit 且首帧→本帧 ≥2 s；
+            // 打开档 1 帧 / 0 ms（与改前逐字节等价）。
+            if (exitFrames == 0) exitFirstTs = now
+            exitFrames++
+            val autoLock = autoLockOn()
+            val needFrames = if (autoLock) 1 else EXIT_FRAMES_AUTOLOCK_OFF
+            val needMs = if (autoLock) 0L else EXIT_MIN_MS_AUTOLOCK_OFF
+            val spanMs = now - exitFirstTs
+            if (exitFrames < needFrames || spanMs < needMs) {
+                // 帧数或跨度未凑满：保持 TRIGGERED，继续收后续弱帧
+                return Verdict(false, state, reset, false)
+            }
+
             state = State.IDLE
             exitFrames = 0
             exitFirstTs = 0L
             quietLogged = false
             linkHits = 0
-            log("BLE_DISARM", "1 帧 rssi=$rssi < exit=$exit ⇒ 判离开，复位 IDLE")
+            // 6.4.12（docs/153）：落锁关闭档补打 lastHitTs=now 冷却（见 autoLockOn() 注释）；
+            // 复位后 30 s 内再来的强帧会被 BLE_MIN_INTERVAL_MS 挡下（suppressed，不下发解锁）。
+            val cool = !autoLock
+            if (cool) lastHitTs = now
+            val how = if (needFrames <= 1) "1 帧"
+                else "连续 $needFrames 帧且跨度 " + (spanMs / 1000) + " s（≥ " + (needMs / 1000) + " s）"
+            log("BLE_DISARM", "$how rssi=$rssi < exit=$exit ⇒ 判离开，复位 IDLE"
+                + (if (cool) "（落锁关 → 打 30 s 冷却）" else ""))
             return Verdict(false, state, reset, false, left = true)
         }
 
